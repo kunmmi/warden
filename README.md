@@ -52,6 +52,38 @@ You verify; it trades.
 
 ---
 
+## Architecture
+
+A TypeScript monorepo plus a small Solidity surface, wired around one venue:
+
+- **`packages/core`** — chain constants, the verified token registry, the
+  policy-wall definition, shared types.
+- **`web`** — Next.js dashboard: onboarding, the create-wallet/grant flow, live
+  positions, trade record, kill switch, scoreboard, settings + all APIs.
+- **`worker`** — the Node runtime: grant sync → strategy tick → policy check →
+  quote simulation → execute → record, plus the Telegram bridge and PC-control
+  layer.
+- **`desktop`** — an Electron wrapper for a one-click Windows install (bundles
+  Node, tray control).
+- **`contracts`** — `BreakerRegistry` + `KernelBreakerPolicy`, a Kernel v3
+  module (type 5) that fails every UserOp once a drawdown breaker trips.
+
+Execution runs on **PancakeSwap v3** only, valued off a **15-minute TWAP**
+(never spot) behind a pool-depth floor and a spot-vs-TWAP divergence guard —
+see [Adding your own tokens](#adding-your-own-tokens-memecoins) below for why.
+
+**On the fork.** warden is a port and re-architecture of an upstream project,
+`merrymen` (built for a different chain), onto BNB Smart Chain. The
+account-abstraction plumbing (ERC-4337, Kernel v3.3 session keys)
+and the overall agent/strategy/dashboard shape carry over from that base. What's
+original to this port: the **PancakeSwap v3 venue layer** (routing, quoting,
+two-hop pricing), the **TWAP valuation and divergence guards** described above,
+the **`BreakerRegistry`/`KernelBreakerPolicy` contracts**, and the **BSC token
+registry** — the pieces that make the safety claims true on this chain rather
+than the one it was designed for.
+
+---
+
 ## The workflow, end to end
 
 1. **Install** it (one line — installs Node too if you need it).
