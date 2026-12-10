@@ -1,6 +1,6 @@
 import { memo } from "react";
 import { Linking, Pressable, StyleSheet, Text, View } from "react-native";
-import { EXPLORER } from "@/net/chainlinks";
+import { txUrl } from "@/net/chainlinks";
 import { usePosition, useTrade } from "@/store/selectors";
 import { C } from "./tokens";
 
@@ -29,10 +29,10 @@ export const PositionRowView = memo(function PositionRowView({ symbol }: { symbo
   const p = usePosition(symbol);
   if (!p) return null;
 
-  // A pool price cleared the depth and divergence guards, so it's actionable —
-  // but it's a thinner claim than an external feed and the row says which. Never
-  // render both the same way.
-  const pooled = p.price_source === "pool";
+  // A DexScreener-only price cleared the liquidity guards, so it's actionable —
+  // but it's a thinner claim than one cross-checked against Jupiter and the row
+  // says which. Never render both the same way.
+  const pooled = p.price_source === "dexscreener";
   const stale = p.price_stale === 1;
 
   return (
@@ -47,7 +47,7 @@ export const PositionRowView = memo(function PositionRowView({ symbol }: { symbo
             that lined up. */}
         {(pooled || stale) && (
           <View style={styles.tags}>
-            {pooled && <Text style={[styles.tag, styles.tagPool]}>pool</Text>}
+            {pooled && <Text style={[styles.tag, styles.tagPool]}>dex only</Text>}
             {stale && <Text style={[styles.tag, styles.tagStale]}>stale</Text>}
           </View>
         )}
@@ -82,7 +82,7 @@ export const TapeRowView = memo(function TapeRowView({ id }: { id: string }) {
       ? `${t.sell_token ?? "?"} → ${t.buy_token ?? "?"}`
       : t.kind.replace("vault-", "vault ");
 
-  const openReceipt = t.tx_hash ? () => void Linking.openURL(`${EXPLORER}/tx/${t.tx_hash}`) : undefined;
+  const openReceipt = t.tx_hash ? () => void Linking.openURL(txUrl(t.tx_hash!)) : undefined;
 
   // The receipt is the whole point of a non-custodial agent, so where one exists
   // the row is the link to it. Everywhere else in the app a chain identifier is
@@ -161,6 +161,6 @@ const styles = StyleSheet.create({
   status: { fontSize: 11, textTransform: "uppercase", letterSpacing: 0.5 },
   tags: { flexDirection: "row", gap: 6 },
   tag: { fontSize: 10, paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4, overflow: "hidden" },
-  tagPool: { color: C.gold, backgroundColor: "rgba(240,185,11,0.14)" },
+  tagPool: { color: C.gold, backgroundColor: "rgba(52,211,166,0.14)" },
   tagStale: { color: C.dim, backgroundColor: "rgba(148,168,158,0.14)" },
 });

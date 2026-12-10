@@ -59,7 +59,7 @@ npm install -g "github:kunmmi/warden"
 echo
 grn "warden is ready. next:"
 dim "  warden setup     # confirm the rig"
-dim "  warden onboard   # keys, strategy, basket"
+dim "  warden onboard   # RPC, strategy, basket (paper mode first)"
 dim "  warden start     # dashboard at localhost:3100 + the worker"
 echo
 

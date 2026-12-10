@@ -1,5 +1,5 @@
-// FIRST IMPORT, ALWAYS. viem and ox build TextEncoder/TextDecoder at module scope
-// and @noble/hashes snapshots globalThis.crypto on first evaluation, so anything
+// FIRST IMPORT, ALWAYS. @noble/hashes snapshots globalThis.crypto on first
+// evaluation and the text codecs must exist before key code runs, so anything
 // that loads before this permanently misses the polyfills. Do not move it, and do
 // not let an import sorter move it. See polyfills.ts for the full reasoning.
 import '../../polyfills';
@@ -31,7 +31,7 @@ export default function RootLayout() {
   // mean two intervals pulling the same payload.
   useFeedPoller();
 
-  // Build the secp256k1 precompute table off the critical path, so the first
+  // Build the ed25519 precompute table off the critical path, so the first
   // signature isn't the slow one. Fire-and-forget by design: a cold curve is a
   // performance problem, but a throw here would be a dead app.
   useEffect(() => {
@@ -62,7 +62,7 @@ export default function RootLayout() {
           `settings` is pushed over it and holds everything you set up once: the
           wall, the Telegram link, your recovery phrase.
 
-          `onboarding` and `recover` are not destinations at all. The owner-key
+          `onboarding` and `recover` are not destinations at all. The key
           gate sends you to them, and neither is dismissable by gesture: swiping
           past either one lands on a screen that cannot work.
         */}

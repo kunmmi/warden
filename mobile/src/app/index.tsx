@@ -201,7 +201,7 @@ export default function Home() {
 
             <Text style={styles.equity}>{money(equity)}</Text>
             <View style={styles.equityMeta}>
-              <Text style={styles.unit}>USDT</Text>
+              <Text style={styles.unit}>USDC</Text>
               {delta !== null && (
                 <Text style={[styles.delta, { color: delta >= 0 ? C.green : C.red }]}>
                   {delta >= 0 ? "+" : ""}
@@ -250,8 +250,8 @@ const styles = StyleSheet.create({
   // 44dp: the minimum touch target. The icon is 20, so the box carries the rest.
   gear: { width: 44, height: 44, alignItems: "center", justifyContent: "center", marginRight: -12 },
   demoChip: {
-    backgroundColor: "rgba(240,185,11,0.12)",
-    borderColor: "rgba(240,185,11,0.35)",
+    backgroundColor: "rgba(52,211,166,0.12)",
+    borderColor: "rgba(52,211,166,0.35)",
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 8,

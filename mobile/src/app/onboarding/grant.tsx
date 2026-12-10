@@ -1,27 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { router } from "expo-router";
 import { signGrant } from "@/crypto/signGrant";
 import { saveGrant } from "@/crypto/grantStore";
 import { isMock } from "@/net/api";
 // A VALUE import, not just a type. The tradeable set is read from the shared core
-// package so the wall lists what the key may actually touch — and because a
+// package so the screen lists what the agent may actually touch — and because a
 // type-only import would be erased at compile time, leaving the Metro alias for
 // @warden/core configured but never exercised, which is the same as untested.
-import { TRADEABLE_SYMBOLS, type GrantCaps } from "@warden/core";
-import { accountFromMnemonic } from "@/crypto/mnemonic";
+import { TRADEABLE_SYMBOLS, isSolanaAddress, type GrantCaps } from "@warden/core";
+import { agentFromMnemonic } from "@/crypto/mnemonic";
 import { readOwner } from "@/crypto/keystore";
 import { useBottomPad, useTopPad } from "@/ui/insets";
 import { C } from "@/ui/tokens";
 
 /**
- * The permission wall — what the agent will be allowed to do, before it can.
+ * The agent wallet and its caps — what the agent will be allowed to do, before it can.
  *
- * This screen's job is comprehension, not decoration. The caps below are not
- * settings the app enforces politely; once signed they are conditions inside the
- * account contract, and a fully compromised agent still cannot exceed them. That
- * is the entire product, so the screen says it in plain words rather than showing
- * five sliders and hoping.
+ * This screen's job is comprehension, not decoration. On Solana the caps below
+ * are NOT enforced on-chain: they are checked by warden's own policy code before
+ * the agent signs anything, and the key lives with that code. They stop bugs and
+ * runaway strategies; they do not stop an attacker who owns the agent's machine.
+ * The one hard limit is how much you send to the wallet — so the screen says that
+ * in plain words rather than showing five sliders and hoping.
  *
  * Presets and values are the same three the dashboard offers, so a person who set
  * up on desktop sees the same choices here.
@@ -53,6 +54,7 @@ export default function Grant() {
   const bottomPad = useBottomPad();
   const [preset, setPreset] = useState(PRESETS[1]);
   const [owner, setOwner] = useState<string | null>(null);
+  const [withdraw, setWithdraw] = useState("");
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState("signing…");
   const [signed, setSigned] = useState<string | null>(null);
@@ -63,7 +65,7 @@ export default function Grant() {
       const status = await readOwner();
       if (status.state === "present") {
         try {
-          setOwner(accountFromMnemonic(status.mnemonic).address);
+          setOwner(agentFromMnemonic(status.mnemonic).address);
         } catch {
           setOwner(null);
         }
@@ -85,19 +87,25 @@ export default function Grant() {
         setError("Your key isn't available. Restart onboarding.");
         return;
       }
+      const to = withdraw.trim();
+      if (to && !isSolanaAddress(to)) {
+        setError("That withdrawal address doesn't look like a Solana address (32–44 base58 characters).");
+        return;
+      }
       const { grant } = await signGrant({
         mnemonic: status.mnemonic,
         caps,
+        withdrawalAddresses: to ? [to] : [],
         onProgress: setStep,
       });
       await saveGrant(grant);
-      setSigned(grant.smartAccount);
+      setSigned(grant.wallet);
     } catch (e) {
       setError(e instanceof Error ? `${e.message}` : "Signing failed.");
     } finally {
       setBusy(false);
     }
-  }, [caps]);
+  }, [caps, withdraw]);
 
   // Say it before the walkthrough, not as a thrown error at the end of it.
   // signGrant refuses too — that is the real enforcement, and this is the part
@@ -110,9 +118,8 @@ export default function Grant() {
         <Text style={styles.h1}>Not in a demo build</Text>
         <Text style={styles.lede}>
           This build reads generated data — the balances and trades it shows are invented on the phone. So it
-          will not sign a permission wall, because signing one would create a real account on Robinhood Chain
-          that real money could be sent to, and every number this app then showed you about it would be
-          fiction.
+          will not create an agent wallet, because that would produce a real Solana address that real money
+          could be sent to, and every number this app then showed you about it would be fiction.
         </Text>
         <Text style={styles.lede}>
           Your recovery phrase is real and is safe on this device. To actually run an agent, install a build
@@ -127,12 +134,13 @@ export default function Grant() {
 
   return (
     <ScrollView style={styles.root} contentContainerStyle={[styles.content, { paddingTop: topPad, paddingBottom: bottomPad }]}>
-      <Text style={styles.h1}>The permission wall</Text>
+      <Text style={styles.h1}>Your agent wallet</Text>
       <Text style={styles.lede}>
-        You&apos;re about to give your agent a key that can trade — and only trade, inside these limits. They
-        live in the account contract on-chain, not in this app: a compromised agent can trade inside the
-        wall, but it can&apos;t sign anything in your name, can&apos;t send your funds to an address you
-        didn&apos;t register, and can&apos;t touch your ETH.
+        You&apos;re about to create the agent&apos;s hot wallet: one Solana key, derived from your recovery phrase.
+        The limits below are enforced by warden&apos;s own policy code before the agent signs a trade — not
+        by the blockchain. They stop bugs and runaway strategies, not someone who takes over the machine the
+        agent runs on. What truly bounds your loss is how much you fund the wallet with, so send it only
+        what you can afford to lose.
       </Text>
 
       <Text style={styles.section}>temperament</Text>
@@ -151,10 +159,10 @@ export default function Grant() {
 
       <Text style={styles.section}>what it may do</Text>
       <View style={styles.caps}>
-        <Cap label="most per trade" value={`${caps.perTradeUsdg} USDT`} />
-        <Cap label="most per day" value={`${caps.dailyUsdg} USDT`} />
+        <Cap label="most per trade" value={`${caps.perTradeUsdg} USDC`} />
+        <Cap label="most per day" value={`${caps.dailyUsdg} USDC`} />
         <Cap label="trades per day" value={`${caps.maxOpsPerDay}`} />
-        <Cap label="key expires in" value={`${caps.expiryDays} days`} />
+        <Cap label="grant expires in" value={`${caps.expiryDays} days`} />
         <Cap label="stops out at" value={`−${caps.maxDrawdownPct}% drawdown`} last />
       </View>
 
@@ -167,33 +175,57 @@ export default function Grant() {
         ))}
       </View>
       <Text style={styles.symbolNote}>
-        {TRADEABLE_SYMBOLS.length} assets, read from the same registry the worker uses. Anything not on this
-        list needs a new wall, signed by you.
+        {TRADEABLE_SYMBOLS.length} assets, read from the same registry the worker uses, with USDC as cash.
+        Anything not on this list has to be added by you.
       </Text>
 
       <Text style={styles.section}>what it may never do</Text>
       <View style={styles.nevers}>
-        <Never text="Move funds to an address you didn't approve — transfers are capped per call on-chain and need your explicit confirmation." />
-        <Never text="Trade an asset outside the allowed list. Adding one means signing a new wall, which is why it can't widen by itself." />
-        <Never text="Outlive its expiry. The key dies on schedule even if every other control fails." />
-        <Never text="Touch your recovery phrase. It never leaves this phone — not to us, not to the agent, not over the network." />
+        <Never text="Send USDC to an address you didn't register — transfers need a registered address and your explicit confirmation. (Policy-enforced, not on-chain.)" />
+        <Never text="Trade an asset outside the allowed list. Adding one is your decision, not the agent's." />
+        <Never text="Keep trading past its expiry. The agent stands down on schedule — but that is warden's code, not the chain." />
+        <Never text="Receive your recovery phrase. It never leaves this phone. The wallet key derived from it is kept in this phone's keychain." />
       </View>
 
       {owner && (
         <View style={styles.ownerBox}>
-          <Text style={styles.ownerLabel}>signing as</Text>
+          <Text style={styles.ownerLabel}>agent wallet</Text>
           <Text style={styles.ownerAddr}>{owner}</Text>
         </View>
       )}
 
+      {!signed && (
+        <>
+          <Text style={styles.section}>withdrawal address (optional)</Text>
+          <TextInput
+            style={styles.input}
+            value={withdraw}
+            onChangeText={(t) => {
+              setWithdraw(t);
+              setError(null);
+            }}
+            placeholder="a Solana wallet you control"
+            placeholderTextColor={C.faint}
+            autoCapitalize="none"
+            autoCorrect={false}
+            spellCheck={false}
+          />
+          <Text style={styles.symbolNote}>
+            The only address the agent may send USDC to. Leave it empty and the agent cannot transfer out at all.
+            Addresses are case-sensitive — paste, don&apos;t retype.
+          </Text>
+        </>
+      )}
+
       {signed ? (
         <View style={styles.done}>
-          <Text style={styles.doneTitle}>Wall signed</Text>
-          <Text style={styles.doneLabel}>smart account</Text>
+          <Text style={styles.doneTitle}>Agent wallet created</Text>
+          <Text style={styles.doneLabel}>wallet address</Text>
           <Text style={styles.doneAddr}>{signed}</Text>
           <Text style={styles.doneText}>
-            Fund this address with USDT and BNB for gas, and your agent can start inside the limits above. Your
-            recovery phrase never left this phone.
+            Fund this address with USDC and a little SOL for fees to let the agent trade live — and only what you
+            can afford to lose. Until you switch live trading on, it trades on paper. Your recovery phrase never
+            left this phone.
           </Text>
         </View>
       ) : (
@@ -206,12 +238,12 @@ export default function Grant() {
                 <Text style={styles.primaryText}>{step}</Text>
               </View>
             ) : (
-              <Text style={styles.primaryText}>Sign this wall</Text>
+              <Text style={styles.primaryText}>Create the agent wallet</Text>
             )}
           </Pressable>
           <Text style={styles.signNote}>
-            Signing happens on this device. Only the capped session key is ever shareable — your recovery
-            phrase is not part of what gets signed or sent.
+            Everything happens on this device. The grant holds the wallet key so a worker you point this phone at
+            can trade; your recovery phrase is not part of it and is never sent anywhere.
           </Text>
         </>
       )}
@@ -268,7 +300,7 @@ const styles = StyleSheet.create({
     gap: 4,
     minHeight: 60,
   },
-  presetOn: { borderColor: C.gold, backgroundColor: "rgba(240,185,11,0.10)" },
+  presetOn: { borderColor: C.gold, backgroundColor: "rgba(52,211,166,0.10)" },
   presetHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   presetLabel: { color: C.text2, fontSize: 15, fontWeight: "600" },
   presetLabelOn: { color: C.gold },
@@ -307,6 +339,16 @@ const styles = StyleSheet.create({
   ownerBox: { backgroundColor: C.bg2, borderRadius: 10, padding: 13, gap: 4, marginTop: 14 },
   ownerLabel: { color: C.faint, fontSize: 11, textTransform: "uppercase", letterSpacing: 1 },
   ownerAddr: { color: C.text2, fontSize: 12 },
+  input: {
+    backgroundColor: C.bg2,
+    borderWidth: 1,
+    borderColor: C.border,
+    borderRadius: 12,
+    color: C.text,
+    padding: 14,
+    minHeight: 48,
+    fontSize: 14,
+  },
   primary: {
     backgroundColor: C.gold,
     borderRadius: 12,

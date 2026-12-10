@@ -20,7 +20,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SRC = path.join(ROOT, "web", "public", "wardenlogo.png");
+const SRC = path.join(ROOT, "web", "public", "robot-mark.jpg");
 const OUT = path.join(ROOT, "web", "public");
 
 // Sampled from the source's own corner so the maskable padding is invisible

@@ -1,7 +1,7 @@
 {
   "name": "warden",
   "version": "0.1.0",
-  "description": "Trading agents you never have to trust — self-hosted, inside hard caps. On-chain trading is non-custodial: keys stay on your machine, caps enforced by the account contract itself. For BSC; Telegram control; write-your-own strategies.",
+  "description": "Trading agents you never have to trust blindly — self-hosted, inside hard caps. A local capped hot wallet: keys stay on your machine, you fund only what you can lose, every swap is quoted, inspected and simulated first, and live trading is off until you switch it on. For Solana; Telegram control; write-your-own strategies.",
   "license": "MIT",
   "homepage": "https://TODO-your-domain.example",
   "repository": {
@@ -42,21 +42,21 @@
     "dev:web": "cd web && next dev -p 3100 -H 127.0.0.1",
     "dev:worker": "tsx worker/src/index.ts",
     "test": "tsx --test \"worker/src/**/*.test.ts\"",
-    "test:contracts": "cd contracts && npm test",
-    "typecheck": "tsc --noEmit -p worker && tsc --noEmit -p web"
+    "typecheck": "tsc --noEmit -p worker && tsc --noEmit -p web",
+    "sim:mainnet": "tsx worker/src/sim-mainnet.ts",
+    "sim:devnet": "tsx worker/src/sim-devnet.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.110.0",
     "@noble/hashes": "^1.8.0",
-    "@zerodev/ecdsa-validator": "^5.4.9",
-    "@zerodev/permissions": "^5.6.3",
-    "@zerodev/sdk": "^5.5.10",
+    "@solana/spl-token": "^0.4.15",
+    "@solana/web3.js": "^1.99.0",
+    "bs58": "^5.0.0",
     "next": "^15.1.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "tsx": "^4.19.0",
-    "typescript": "^5.6.0",
-    "viem": "^2.28.0"
+    "typescript": "^5.6.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

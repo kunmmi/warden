@@ -4,8 +4,8 @@ import { Parallax } from "@/components/Parallax";
 import { Marquee } from "@/components/Marquee";
 
 const MARQUEE = [
-  "Self-hosted", "Your keys, your caps", "On-chain permission wall", "LLM proposes, code disposes",
-  "Telegram control", "Voice & vision", "Simulated before signed", "Kill switch", "Open source · MIT",
+  "Self-hosted", "Your keys, your caps", "Fund only what you can lose", "LLM proposes, code disposes",
+  "Telegram control", "Voice & vision", "Inspected & simulated before signed", "Paper first", "Kill switch", "Open source · MIT",
 ];
 
 const GITHUB = "https://github.com/kunmmi/warden";
@@ -31,8 +31,8 @@ function Wordmark() {
 
 const PROMISES: [IconName, string][] = [
   ["key", "Your keys, your caps"],
-  ["shield", "Bounded worst case"],
-  ["beaker", "Every trade simulated"],
+  ["shield", "Loss bounded by funding"],
+  ["beaker", "Every swap inspected"],
   ["chart", "Fees only on profit"],
   ["ledger", "An honest scoreboard"],
 ];
@@ -40,19 +40,19 @@ const PROMISES: [IconName, string][] = [
 const CAPS: [IconName, string, string][] = [
   ["cpu", "LLM strategist", "Bring any key — Groq, OpenAI, Anthropic, Gemini and more — and it proposes typed buy/sell/hold at decision windows; deterministic code validates and disposes. The model never sees an address."],
   ["calendar", "Built-in strategies", "steady-basket DCA, weekend-gap, even-keel, dip-hunter, or a hot-reloaded bot you write yourself — every strategy is free, none of them gated."],
-  ["shield", "On-chain caps", "Per-trade, daily, ops/day, drawdown breaker, key expiry — enforced by the account contract on every operation."],
-  ["beaker", "Simulate first", "Every swap gets a live quote before it is signed. Minimum-out is met, or nothing moves."],
-  ["transfer", "Chat transfers", "Send funds out from Telegram — off by default, amount-capped on-chain, and always behind an explicit confirm."],
+  ["shield", "Policy caps", "Per-trade, daily, ops/day, drawdown breaker, grant expiry — checked by warden's own policy code before anything is signed. Not on-chain: the funded balance is the hard limit."],
+  ["beaker", "Simulate first", "Every Jupiter swap is quoted, its transaction inspected and simulated before it is signed. Minimum-out is met, or nothing moves."],
+  ["transfer", "Chat transfers", "Send funds out from Telegram — off by default, limited to addresses you registered, amount-capped by policy, and always behind an explicit confirm."],
   ["ledger", "Honest scoreboard", "Rejections shown with the same weight as wins. A simulation receipt attached to every trade."],
-  ["bell", "Proactive pings", "Trades landing, drawdown, gas and expiry warnings, your price alerts, a daily report at your hour."],
+  ["bell", "Proactive pings", "Trades landing, drawdown, low-SOL and expiry warnings, your price alerts, a daily report at your hour."],
   ["eye", "Voice & vision", "Send a voice note; ask what is on your screen. Powered by your own Anthropic key."],
-  ["power", "Kill switch", "One command destroys the grant; the worker stands down next tick. On-chain expiry is the backstop."],
+  ["power", "Kill switch", "One command destroys the grant; the worker stands down next tick. Grant expiry is the backstop."],
 ];
 
 const STEPS: [string, string, string][] = [
   ["1", "Install & open it", "The one-click app installs warden and opens your dashboard. No accounts, nothing to connect."],
-  ["2", "Create your agent — it trades on paper instantly", "Pick a spending-limit preset and go. Your agent starts trading at real live BSC prices with pretend money, so you watch it work before risking a cent."],
-  ["3", "Add a key to go live", "When you're ready, paste one free bundler key and the same agent trades for real — inside the exact same limits. Steer it from Telegram if you like."],
+  ["2", "Create your agent — it trades on paper instantly", "Pick a spending-limit preset and go. Your agent starts trading at real live Solana prices with pretend money, so you watch it work before risking a cent."],
+  ["3", "Fund it to go live", "When you're ready, send the agent's wallet a small amount of USDC plus a little SOL for fees, flip the live-trading switch, and the same agent trades for real through Jupiter — inside the same limits. Steer it from Telegram if you like."],
 ];
 
 export default function Home() {
@@ -68,10 +68,10 @@ export default function Home() {
             Trading agents you never have to trust.
           </h1>
           <p className="hero-sub" data-reveal="up" style={{ ["--d" as string]: "90ms" }}>
-            warden is a trading bot you run yourself. It works BNB Smart Chain for you —
-            but your keys stay on your machine, and the spending limits you set are enforced by the
-            blockchain itself, so it can never spend more than you allow. Name it, chat with it, and
-            steer it from Telegram.
+            warden is a trading bot you run yourself. It trades Solana for you —
+            your key stays on your machine, it only ever holds the small balance you fund it with, and
+            your spending caps are checked before every trade. Name it, chat with it, and steer it
+            from Telegram.
           </p>
           <div className="hero-cta" data-reveal="up" style={{ ["--d" as string]: "170ms" }}>
             <span className="mag" data-magnetic>
@@ -126,9 +126,9 @@ export default function Home() {
             <h2 data-reveal="mask">The wall is the product.</h2>
             <p data-reveal="up" style={{ ["--d" as string]: "80ms" }}>
               Anyone can ship a trading agent. The hard thing — the thing warden is — is an agent
-              you don&apos;t have to trust: it runs on your machine, holds keys that never leave it,
-              and trades inside caps the chain itself enforces. Everything else on this page is
-              built on top of that wall.
+              you don&apos;t have to trust: it runs on your machine, holds a key that never leaves it,
+              holds only what you chose to fund it with, and trades inside caps its policy code
+              checks before every signature. Everything else on this page is built on top of that wall.
             </p>
           </div>
 
@@ -137,16 +137,20 @@ export default function Home() {
               The rule of the house: <b>the model proposes, deterministic code disposes.</b>
             </div>
             <p>
-              No strategist, Telegram message, or voice note ever constructs calldata, moves funds,
+              No strategist, Telegram message, or voice note ever builds a transaction, moves funds,
               or touches your PC without passing a closed, typed command set and — for money — the
-              on-chain policy wall. Trades pass caps enforced by the account contract. Transfers are
-              amount-capped and confirm-gated. PC actions are off by default, allowlisted, and
-              confirmed. A prompt-injected “send everything to 0xevil” can at worst produce a
+              policy wall. Every swap is quoted through Jupiter, its transaction is inspected and
+              simulated, and only then signed. Transfers go only to addresses you registered and are
+              confirm-gated. PC actions are off by default, allowlisted, and confirmed. A
+              prompt-injected “send everything to an attacker&apos;s address” can at worst produce a
               confirmation card you will see and cancel.
             </p>
             <p>
-              And you don&apos;t take our word for it: your dashboard shows the account contract,
-              the session key, and every cap with explorer links — and a <b>prove the wall</b>{" "}
+              To be plain about the limits: on Solana a plain keypair has no on-chain spending
+              rules. The caps live in warden&apos;s own code, which runs on the same machine as the
+              key — they stop bugs, runaway strategies and bad model output, not someone who
+              already owns your computer. The hard bound on loss is the balance you funded.
+              Your dashboard shows the wallet with explorer links, and a <b>prove the wall</b>{" "}
               button that fires malicious intents through the live policy so you can watch each one
               bounce.
             </p>
@@ -164,11 +168,12 @@ export default function Home() {
             <div className="cell" data-reveal="up" style={{ ["--d" as string]: "80ms" }}>
               <h4>warden inverts it</h4>
               <p>
-                The agent lives on your machine and holds a session key whose limits — how much per
-                trade, how often, how long it lives, and <em>where value may land</em> — are
-                enforced by your account contract on-chain, verifiable in the explorer. A
-                compromised agent can trade inside that wall. It cannot send your funds to an
-                address you never registered, and it cannot sign anything. You verify; it trades.
+                The agent lives on your machine and holds its own capped hot wallet — a separate
+                keypair, funded with only what you are prepared to lose, never your main wallet. Its
+                limits — how much per trade, how often, how long the grant lives, and <em>where
+                value may be sent</em> — are enforced by warden&apos;s policy code, and the balance
+                you funded is the ceiling on any loss. Keep the rest of your funds elsewhere. You
+                size the risk; it trades.
               </p>
             </div>
           </div>
@@ -180,11 +185,11 @@ export default function Home() {
         <div className="wrap">
           <div className="section-head">
             <div className="tag" data-reveal="fade"><span className="n">02</span> — what it is</div>
-            <h2 data-reveal="mask">An agent that works BSC while you sleep.</h2>
+            <h2 data-reveal="mask">An agent that works Solana while you sleep.</h2>
             <p data-reveal="up" style={{ ["--d" as string]: "80ms" }}>
               The strategist proposes; deterministic code disposes. Nothing the model outputs — a
               trade, a transfer, a command — reaches your funds or your machine without passing a
-              typed, closed command set and the on-chain policy wall.
+              typed, closed command set and the policy wall.
             </p>
           </div>
 
@@ -198,7 +203,7 @@ export default function Home() {
                 <code className="inline">~/.warden</code> and never leave it.
               </p>
               <ul className="feature-list">
-                {["Create a wallet in-browser — nothing to connect", "Caps enforced by the account contract on every op", "Testnet sandbox or real mainnet, you choose", "Kill switch destroys the grant, halts the agent"].map((t) => (
+                {["Create a capped hot wallet in-browser — nothing to connect", "Caps checked by policy before every signature", "Paper trading by default; live is an explicit switch", "Kill switch destroys the grant, halts the agent"].map((t) => (
                   <li key={t}>{t}</li>
                 ))}
               </ul>
@@ -207,7 +212,7 @@ export default function Home() {
               <pre className="code" style={{ border: "none", borderRadius: 0, background: "transparent" }}>
 {`~/.warden/
 ├─ settings.json     `}<span className="tok">{`# your knobs`}</span>{`
-├─ grant.json        `}<span className="tok">{`# the signed wall`}</span>{`
+├─ grant.json        `}<span className="tok">{`# the capped wallet + caps`}</span>{`
 ├─ warden.db       `}<span className="tok">{`# the ledger`}</span>{`
 ├─ strategies/       `}<span className="tok">{`# your own bots`}</span>{`
 └─ soul/             `}<span className="tok">{`# who your agent is`}</span>{`
@@ -228,16 +233,16 @@ export default function Home() {
                 inside the same permission walls. It even speaks first.
               </p>
               <ul className="feature-list">
-                {["“how are we doing?” · “pause everything”", "Trade pings, drawdown & gas warnings, daily digest", "Transfers are triple-guarded and always confirmed", "Voice notes work too"].map((t) => (
+                {["“how are we doing?” · “pause everything”", "Trade pings, drawdown & low-SOL warnings, daily digest", "Transfers are triple-guarded and always confirmed", "Voice notes work too"].map((t) => (
                   <li key={t}>{t}</li>
                 ))}
               </ul>
             </div>
             <div className="mock chat" data-reveal="up" style={{ ["--d" as string]: "120ms" }}>
               <div className="msg me">how are we doing today?</div>
-              <div className="msg bot">Up <b>+$14.20</b> (+2.1%) · WBNB is your best holding. Two arrows loosed, both landed. Quiet and green.</div>
-              <div className="msg me">buy 20 usdt of cake</div>
-              <div className="msg bot">Submitted buy 20 USDT CAKE — watch <span className="mono">/trades</span>. Passed the policy wall.</div>
+              <div className="msg bot">Up <b>+$14.20</b> (+2.1%) · SOL is your best holding. Two arrows loosed, both landed. Quiet and green.</div>
+              <div className="msg me">buy 20 usdc of jup</div>
+              <div className="msg bot">Submitted buy 20 USDC JUP — watch <span className="mono">/trades</span>. Passed the policy wall.</div>
             </div>
           </div>
 
@@ -346,7 +351,7 @@ irm https://raw.githubusercontent.com/kunmmi/warden/main/install.ps1 | iex`}
           </div>
           <p className="install-note" data-reveal="up">
             Runs on <b>Linux, macOS, and Windows</b> — no Docker, no clone. The installers set up
-            Node for you. Your agent starts in <b>paper mode</b> (live BSC prices, simulated fills,
+            Node for you. Your agent starts in <b>paper mode</b> (live Solana prices, simulated fills,
             zero funds), so you can watch it trade in a couple of minutes.
           </p>
 
@@ -387,8 +392,8 @@ irm https://raw.githubusercontent.com/kunmmi/warden/main/install.ps1 | iex`}
               <div className="msg me">/status</div>
               <div className="msg bot">
                 <b>Warden — status</b><br />
-                • worker: alive · chain: BSC mainnet 56<br />
-                • strategy: steady-basket · venue: pancakeswap<br />
+                • worker: alive · chain: Solana mainnet · paper<br />
+                • strategy: steady-basket · venue: jupiter<br />
                 • caps: 50/trade · 500/day · breaker 13%
               </div>
             </div>

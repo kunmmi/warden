@@ -96,7 +96,7 @@ if ($userPath -notlike "*$npmBin*") {
 Write-Host ""
 Say "warden is ready. next:" "Green"
 Write-Host "    warden setup     " -NoNewline; Write-Host "# confirm the rig" -ForegroundColor DarkGray
-Write-Host "    warden onboard   " -NoNewline; Write-Host "# keys, strategy, basket" -ForegroundColor DarkGray
+Write-Host "    warden onboard   " -NoNewline; Write-Host "# RPC, strategy, basket (paper mode first)" -ForegroundColor DarkGray
 Write-Host "    warden start     " -NoNewline; Write-Host "# dashboard at localhost:3100 + the worker" -ForegroundColor DarkGray
 Write-Host ""
 Say "(if 'warden' isn't found, open a fresh terminal -- PATH updates need one)" "DarkGray"

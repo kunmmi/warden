@@ -4,12 +4,12 @@ import { router } from "expo-router";
 import * as LocalAuthentication from "expo-local-authentication";
 import * as Clipboard from "expo-clipboard";
 import type { StoredGrant } from "@warden/core";
-import { EXPLORER } from "@/net/chainlinks";
+import { addressUrl } from "@/net/chainlinks";
 import { feedOrigin, isMock } from "@/net/api";
 import { chatUrl, fetchTelegramStatus, type TelegramStatus } from "@/net/telegram";
 import { forgetOwner, readOwner } from "@/crypto/keystore";
 import { clearGrant, readGrant, secondsLeft } from "@/crypto/grantStore";
-import { accountFromMnemonic } from "@/crypto/mnemonic";
+import { agentFromMnemonic } from "@/crypto/mnemonic";
 import { useBottomPad, useTopPad } from "@/ui/insets";
 import { useNoScreenshots } from "@/ui/useNoScreenshots";
 import { C } from "@/ui/tokens";
@@ -20,15 +20,15 @@ import { C } from "@/ui/tokens";
  * The hard part here is the stop button. On the dashboard the kill switch is wired
  * end to end, because the dashboard sits on the same machine as the worker. This
  * app does not. Deleting a grant from this phone's keychain removes OUR copy; it
- * does not reach an agent that is already running elsewhere with the session key,
- * and it certainly does not touch the chain.
+ * does not reach an agent that is already running elsewhere with a copy of the
+ * wallet key, and it certainly does not touch the chain.
  *
  * A "revoke" button that only clears local state while an agent keeps trading
  * would be the single most dangerous thing in the product — someone would press
  * it, believe they were safe, and walk away. So the destructive action is named
  * for what it actually does, and the section above it explains what genuinely
- * stops an agent: the expiry that is already signed into the key, or moving the
- * funds with the owner key.
+ * stops an agent: the grant's expiry (enforced by the agent's own policy code,
+ * not on-chain), or moving the funds out of the wallet with your phrase.
  *
  * ORDERED BY THE MOMENT YOU REACH FOR IT, not by importance-in-the-abstract:
  * stop it → the secret the stopping depends on → set it up → look it up →
@@ -128,7 +128,7 @@ export default function Settings() {
       const status = await readOwner();
       if (status.state === "present") {
         try {
-          setOwner(accountFromMnemonic(status.mnemonic).address);
+          setOwner(agentFromMnemonic(status.mnemonic).address);
         } catch {
           /* an unreadable key shows as absent rather than crashing the screen */
         }
@@ -233,13 +233,14 @@ export default function Settings() {
             </Bullet>
           ))}
         <Bullet>
-          The expiry already signed into the key —{" "}
-          <Text style={{ color: expiryTone }}>{grant ? countdown(left) : "no key yet"}</Text>. It dies on
-          schedule whether or not anyone intervenes.
+          The grant's expiry —{" "}
+          <Text style={{ color: expiryTone }}>{grant ? countdown(left) : "no grant yet"}</Text>. The agent
+          stands down on schedule — enforced by warden's own code, not by the chain.
         </Bullet>
         <Bullet>
-          Moving the funds out with your recovery phrase. The owner key is the only signer that can, and it is
-          not bound by the caps.
+          Moving the funds out with your recovery phrase. The phrase controls the agent wallet outright —
+          the caps are warden's own software, not a limit on the key. The balance you funded is the hard
+          limit on any loss.
         </Bullet>
         {/* An unreachable agent is itself news on this section — and it used to
             be swallowed, leaving the chat card spinning "checking the bridge…". */}
@@ -259,7 +260,7 @@ export default function Settings() {
         {/* The one action in this list the app CAN perform, so it gets a button
             rather than being described and left to the reader to find. */}
         <Pressable style={styles.action} onPress={() => router.push("/recover")}>
-          <Text style={styles.actionText}>Sweep the account to a wallet I control</Text>
+          <Text style={styles.actionText}>Export the agent wallet key</Text>
         </Pressable>
       </View>
 
@@ -297,13 +298,13 @@ export default function Settings() {
             </Pressable>
           </>
         )}
-        {/* The owner address belongs with the phrase that derives it, not in a
+        {/* The agent address belongs with the phrase that derives it, not in a
             card about spending caps — you check it to confirm this phrase
-            controls the account you think it does. Rendered only when there IS
-            one: a row reading "owner —" is a dash where the reassurance should
+            controls the wallet you think it does. Rendered only when there IS
+            one: a row reading "agent —" is a dash where the reassurance should
             be, on the screen where it matters most. */}
         {owner && (
-          <Row label="owner" value={short(owner)} onCopy={() => Clipboard.setStringAsync(owner)} last />
+          <Row label="agent wallet" value={short(owner)} onCopy={() => Clipboard.setStringAsync(owner)} last />
         )}
       </View>
 
@@ -316,7 +317,7 @@ export default function Settings() {
         WHY IT HANDS OFF RATHER THAN BEING A CHAT BOX. There is no chat endpoint:
         narrateChat lives in the worker, and everything that makes the
         conversation safe lives beside it — the chat allowlist, the single-use
-        link code, and the confirm-park flow that stops "send 400 USDT to 0x…"
+        link code, and the confirm-park flow that stops "send 400 USDC to an unregistered address"
         executing on one message. A chat box here would reach none of that, or
         would need it all rebuilt, and a second implementation of a confirmation
         gate ends up subtly weaker than the first.
@@ -352,14 +353,14 @@ export default function Settings() {
             ) : linked ? (
               <Text style={styles.body}>
                 Linked. Moving money out always takes a second, explicit confirmation in the chat and is
-                capped by the wall you signed — one message can never send your funds anywhere.
+                limited to addresses you registered and capped by your policy — one message can never send your funds anywhere.
               </Text>
             ) : (
               <>
                 <Text style={styles.body}>
                   Ask it what it&apos;s holding, why it made a trade, or tell it to stop — in plain English.
-                  Moving money out always takes a second, explicit confirmation and is capped by the wall you
-                  signed, so one message can never send your funds anywhere.
+                  Moving money out always takes a second, explicit confirmation and is limited to addresses
+                  you registered and capped by your policy, so one message can never send your funds anywhere.
                 </Text>
                 {tg.linkCode && (
                   /* Not one word changed. It moved out of the app's quietest text
@@ -386,52 +387,42 @@ export default function Settings() {
       {/* FOURTH. This is a lookup, not an emergency: the one urgent thing on the
           card — how long the key has left — is now also carried in the stop list
           above, with the same escalating colour. */}
-      <Text style={styles.section}>the wall</Text>
+      <Text style={styles.section}>the caps</Text>
       {!loaded ? (
         <Text style={styles.muted}>reading…</Text>
       ) : grant ? (
         <View style={[styles.card, styles.rowCard]}>
-          <Row label="smart account" value={short(grant.smartAccount)} onCopy={() => Clipboard.setStringAsync(grant.smartAccount)} />
-          {/* Kept, and now copyable. While the session key can still spend more
-              than the caps suggest (see the open wall-narrowing work), this is
-              the identity of the thing that actually moves your money — hiding
-              it under a heading that promises "verify every cap" would make the
-              card more misleading, not less. */}
-          <Row
-            label="session key"
-            value={short(grant.sessionKeyAddress)}
-            onCopy={() => Clipboard.setStringAsync(grant.sessionKeyAddress)}
-          />
-          <Row label="most per trade" value={`${grant.caps.perTradeUsdg} USDT`} />
-          <Row label="most per day" value={`${grant.caps.dailyUsdg} USDT`} />
+          <Row label="agent wallet" value={short(grant.wallet)} onCopy={() => Clipboard.setStringAsync(grant.wallet)} />
+          <Row label="most per trade" value={`${grant.caps.perTradeUsdg} USDC`} />
+          <Row label="most per day" value={`${grant.caps.dailyUsdg} USDC`} />
           <Row label="trades per day" value={String(grant.caps.maxOpsPerDay)} />
           {/* A signed cap, chosen at /grant and shown there as "stops out at
               −10% drawdown", then never surfaced again. A card headed "verify
               every cap" that showed four of five was the bigger problem. */}
           <Row label="stops out at" value={`−${grant.caps.maxDrawdownPct}%`} />
-          <Row label="key expires" value={countdown(left)} tone={expiryTone} last />
+          <Row label="grant expires" value={countdown(left)} tone={expiryTone} last />
           <Pressable
             style={styles.link}
-            onPress={() => Linking.openURL(`${EXPLORER}/address/${grant.smartAccount}`)}
+            onPress={() => Linking.openURL(addressUrl(grant.wallet, grant.chainId))}
           >
-            <Text style={styles.linkText}>verify every cap on the explorer →</Text>
+            <Text style={styles.linkText}>view the wallet on Solscan →</Text>
           </Pressable>
           {/* Expiry is the state where re-signing matters most, and it was the
-              one state with no button for it — "Sign a wall" existed only when
+              one state with no button for it — "Create the agent wallet" existed only when
               there had never been one. */}
           {left <= 0 && (
             <Pressable style={styles.action} onPress={() => router.push("/onboarding/grant")}>
-              <Text style={styles.actionText}>Sign a new wall</Text>
+              <Text style={styles.actionText}>Renew the grant</Text>
             </Pressable>
           )}
         </View>
       ) : (
         <View style={styles.card}>
           <Text style={styles.muted}>
-            No wall signed on this device yet. Without one, nothing can trade on your behalf.
+            No grant on this device yet. Without one, no agent wallet exists to trade on your behalf.
           </Text>
           <Pressable style={styles.action} onPress={() => router.push("/onboarding/grant")}>
-            <Text style={styles.actionText}>Sign a wall</Text>
+            <Text style={styles.actionText}>Create the agent wallet</Text>
           </Pressable>
         </View>
       )}
@@ -539,8 +530,8 @@ const styles = StyleSheet.create({
   /** The gold warn surface from onboarding, so the same class of warning looks
    *  the same wherever it appears. */
   warn: {
-    backgroundColor: "rgba(240,185,11,0.12)",
-    borderColor: "rgba(240,185,11,0.35)",
+    backgroundColor: "rgba(52,211,166,0.12)",
+    borderColor: "rgba(52,211,166,0.35)",
     borderWidth: 1,
     borderRadius: 12,
     padding: 13,
@@ -564,7 +555,7 @@ const styles = StyleSheet.create({
     minHeight: 46,
     alignItems: "center",
     justifyContent: "center",
-    // "Sweep the account to a wallet I control" already fills 80% of the button
+    // "Export the agent wallet key" already fills 80% of the button
     // at the default text size; with no horizontal padding it touches both
     // borders at iOS Larger Text and wraps flush against them above that.
     // recover.tsx solved this on its equivalent button and settings never got it.

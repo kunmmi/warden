@@ -3,7 +3,7 @@ import Link from "next/link";
 
 export const metadata: Metadata = {
   title: "Watch it trade",
-  description: "Live, on-chain trade watching — coming soon for BNB Smart Chain.",
+  description: "Live trade watching for a Solana wallet — coming soon.",
 };
 
 export default function Watch() {
@@ -14,15 +14,16 @@ export default function Watch() {
           <div className="tag" data-reveal="fade"><span className="n">—</span> coming soon</div>
           <h1 data-reveal="mask">Watch it trade.</h1>
           <p className="watch-lede" data-reveal="up">
-            Every trade warden makes is a public transaction on BNB Smart Chain — anyone can already
-            verify it in a block explorer today. This page, a live in-browser tape of any account, is
-            being rebuilt for BSC and isn&apos;t ready yet.
+            Every live trade warden makes is a public Solana transaction — anyone can already
+            verify it in Solscan today. This page, a live in-browser tape of any wallet, is being
+            rebuilt for Solana and isn&apos;t ready yet. Paper-mode trades are simulated and never
+            appear on-chain.
           </p>
         </div>
         <div className="watch-notes">
           <h3>Want to check a trade right now?</h3>
           <p>
-            Your dashboard links the account contract straight to the explorer — that works today,
+            Your dashboard links the agent&apos;s wallet straight to Solscan — that works today,
             no need to wait on this page. See <Link className="link" href="/docs#wallet">the wallet docs</Link>.
           </p>
         </div>

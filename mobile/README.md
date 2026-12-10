@@ -1,3 +1,20 @@
+# warden mobile (Solana)
+
+Companion app for a self-hosted warden agent. It creates the agent's capped
+Solana hot wallet from a BIP-39 phrase on the device (SLIP-0010 ed25519,
+`m/44'/501'/0'/0'`), keeps the grant (caps, expiry, withdrawal allowlist and the
+wallet key) in the keychain, and lets you export the key for recovery.
+
+- Caps are enforced by the worker's policy code, **not on-chain**. The amount you
+  fund the wallet with (USDC for trading, a little SOL for fees) is the most you
+  can lose.
+- Trading is paper by default; live trading is an explicit switch on the worker.
+- `npm test` runs the pure-logic tests (derivation test vector included);
+  `npm run typecheck` runs `tsc --noEmit`.
+- The app has not been run on a device from this port; see `RELEASING.md`.
+
+---
+
 # Welcome to your Expo app 👋
 
 This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).

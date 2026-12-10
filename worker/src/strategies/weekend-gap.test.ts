@@ -15,25 +15,24 @@ function cfg(over: Partial<WeekendGapConfig> = {}): WeekendGapConfig {
       { symbol: "MSFT", token: MSFT, weightBps: 5_000 },
     ],
     enterBudgetUsdg: 100_000_000n, // 100 USDG per gap window
-    swapRouter: ROUTER,
+    swapProgram: ROUTER,
     usdg: USDG,
     ...over,
   };
 }
 
-function holding(token: `0x${string}`, rawBalance: bigint, valueUsdg: bigint): Holding {
+function holding(token: string, rawBalance: bigint, valueUsdg: bigint): Holding {
   return { token, rawBalance, valueUsdg, priceStale: true };
 }
 
 function snap(over: Partial<Snapshot> = {}): Snapshot {
   return {
     cashUsdg: 200_000_000n, // 200 USDG
-    vaultUsdg: 0n,
     holdings: new Map(),
     prices: new Map(),
     pausedTokens: new Set<string>(),
     staleFeeds: new Set<string>(),
-    sequencerUp: true,
+    networkUp: true,
     // Wide open by default: these fixtures predate cap-aware sizing, so the
     // headroom must not clamp them. Clamping is pinned in its own test.
     spendHeadroomUsdg: 1_000_000_000_000n,
@@ -47,7 +46,7 @@ const CLOSED = new Set(["AAPL", "MSFT"]); // both feeds stale = markets closed
 describe("weekendGapTick", () => {
   it("emits nothing when the sequencer is down", () => {
     assert.deepEqual(
-      weekendGapTick(cfg(), snap({ staleFeeds: CLOSED, sequencerUp: false })),
+      weekendGapTick(cfg(), snap({ staleFeeds: CLOSED, networkUp: false })),
       [],
     );
   });

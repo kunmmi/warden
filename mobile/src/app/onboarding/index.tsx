@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { router } from "expo-router";
-import { accountFromMnemonic, buildQuiz, newMnemonic, validateMnemonic } from "@/crypto/mnemonic";
+import { agentFromMnemonic, buildQuiz, newMnemonic, validateMnemonic } from "@/crypto/mnemonic";
 import { keystoreAvailable, writeOwner } from "@/crypto/keystore";
 import { useBottomPad, useTopPad } from "@/ui/insets";
 import { useNoScreenshots } from "@/ui/useNoScreenshots";
@@ -17,9 +17,9 @@ import { C } from "@/ui/tokens";
  * route parameter.
  *
  * NOTHING IS PERSISTED UNTIL THE QUIZ PASSES. That ordering is the whole point:
- * per worker/src/recover.ts the owner key is the ONLY thing that can sweep a
- * smart account, so a key saved before its backup is confirmed is funds with a
- * single point of failure the owner cannot see — and on a phone-only product
+ * the recovery phrase is the ONLY way to re-derive the agent's wallet key, so a
+ * key saved before its backup is confirmed is funds with a single point of
+ * failure the owner cannot see — and on a phone-only product
  * that point of failure is "drops phone in a canal". A key discarded because
  * someone bailed halfway costs nothing.
  *
@@ -146,7 +146,7 @@ export default function OnboardingStart() {
     const check = validateMnemonic(typed);
     if (!check.ok) return null;
     try {
-      return accountFromMnemonic(check.mnemonic).address;
+      return agentFromMnemonic(check.mnemonic).address;
     } catch {
       return null;
     }
@@ -162,12 +162,13 @@ export default function OnboardingStart() {
         <>
           <Text style={styles.h1}>Your key, your machine</Text>
           <Text style={styles.lede}>
-            warden creates a key that lives only on this phone. It signs the permission wall your agent
-            trades inside — and it is the only thing that can ever move your funds back out.
+            warden creates an agent wallet on this phone: one Solana key, derived from a recovery phrase you
+            write down. Fund it with only what you can afford to lose — the amount you send it is the most it can
+            ever lose — and the phrase is how you get anything back out.
           </Text>
 
           <Pressable style={styles.primary} disabled={busy} onPress={create}>
-            {busy ? <ActivityIndicator color="#08120e" /> : <Text style={styles.primaryText}>Create a new key</Text>}
+            {busy ? <ActivityIndicator color="#08120e" /> : <Text style={styles.primaryText}>Create a new agent key</Text>}
           </Pressable>
           <Pressable style={styles.secondary} onPress={() => setStage("import")}>
             <Text style={styles.secondaryText}>I already have a recovery phrase</Text>
@@ -206,7 +207,7 @@ export default function OnboardingStart() {
           />
           {preview && (
             <Text style={styles.preview}>
-              owner address <Text style={styles.previewAddr}>{preview}</Text>
+              agent address <Text style={styles.previewAddr}>{preview}</Text>
             </Text>
           )}
           {error && <Text style={styles.error}>{error}</Text>}
@@ -224,7 +225,7 @@ export default function OnboardingStart() {
         <>
           <Text style={styles.h1}>Write these down</Text>
           <Text style={styles.lede}>
-            Twelve words, in this order. They are the only way to reach your funds if this phone is lost,
+            Twelve words, in this order. They are the only way to reach the wallet's funds if this phone is lost,
             wiped, or stops working. Nobody can send them to you again — not us, not anyone.
           </Text>
 
@@ -380,8 +381,8 @@ const styles = StyleSheet.create({
   wordIndex: { color: C.faint, fontSize: 11, fontVariant: ["tabular-nums"] },
   word: { color: C.text, fontSize: 15, fontWeight: "600" },
   warn: {
-    backgroundColor: "rgba(240,185,11,0.12)",
-    borderColor: "rgba(240,185,11,0.35)",
+    backgroundColor: "rgba(52,211,166,0.12)",
+    borderColor: "rgba(52,211,166,0.35)",
     borderWidth: 1,
     borderRadius: 12,
     padding: 13,
@@ -400,7 +401,7 @@ const styles = StyleSheet.create({
     minHeight: 44,
     justifyContent: "center",
   },
-  optionOn: { borderColor: C.gold, backgroundColor: "rgba(240,185,11,0.12)" },
+  optionOn: { borderColor: C.gold, backgroundColor: "rgba(52,211,166,0.12)" },
   optionText: { color: C.text2, fontSize: 14 },
   optionTextOn: { color: C.gold, fontWeight: "600" },
   error: { color: C.red, fontSize: 13, lineHeight: 19 },

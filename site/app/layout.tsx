@@ -24,16 +24,14 @@ export const metadata: Metadata = {
     template: "%s — warden",
   },
   description:
-    "Self-hosted trading agents you never have to trust. On-chain trading is non-custodial: keys stay on your machine, every cap enforced by the account contract itself. Name your agent, chat with it and steer it from Telegram. For BNB Smart Chain.",
-  // "non-custodial" is scoped to on-chain trading everywhere it appears —
-  // deliberately: a future brokerage rail would be custodial by construction
-  // (the broker holds the account; warden holds a revocable trading token),
-  // and a product-wide absolute here would become false the day it ships.
-  keywords: ["warden", "BNB Smart Chain", "BSC", "trading agent", "self-hosted", "non-custodial on-chain trading", "session keys", "Telegram bot", "crypto", "autonomous agent"],
+    "Self-hosted trading agents you never have to trust. Non-custodial: the key stays on your machine and the agent only holds the capped balance you fund it with; spending caps are checked by its policy code before every trade. Name your agent, chat with it and steer it from Telegram. For Solana, trading through Jupiter.",
+  // Do not claim on-chain enforcement of the caps: on Solana they are enforced
+  // by warden's own policy code, and the funded balance is the hard limit.
+  keywords: ["warden", "Solana", "Jupiter", "SPL tokens", "trading agent", "self-hosted", "non-custodial", "paper trading", "Telegram bot", "crypto", "autonomous agent"],
   openGraph: {
     title: "warden — trading agents you never have to trust",
     description:
-      "Self-hosted trading agents inside hard caps — on-chain, the chain itself enforces them, non-custodially. Verify the wall in the explorer; steer it from Telegram.",
+      "Self-hosted Solana trading agents inside spending caps, funded with only what you can lose. Paper-trade first; steer it from Telegram.",
     url,
     siteName: "warden",
     type: "website",
@@ -41,7 +39,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "warden",
-    description: "Trading agents you never have to trust — your keys, your caps, enforced on-chain.",
+    description: "Trading agents you never have to trust — your keys, your caps, only what you fund.",
   },
   icons: { icon: "/favicon.svg" },
 };

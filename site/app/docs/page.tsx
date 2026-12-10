@@ -2,13 +2,13 @@ import type { Metadata } from "next";
 
 export const metadata: Metadata = {
   title: "Docs",
-  description: "Install Warden, create and fund a wallet, run it, set up Telegram, enable PC control, and understand the safety model.",
+  description: "Install Warden, create and fund a Solana hot wallet, run it, set up Telegram, enable PC control, and understand the safety model.",
 };
 
 const TOC = [
-  ["Getting started", [["install", "Install"], ["wallet", "Create & fund a wallet"], ["run", "Run it"]]],
+  ["Getting started", [["install", "Install"], ["wallet", "Create & fund a wallet"], ["paper-live", "Paper vs live"], ["run", "Run it"]]],
   ["Telegram", [["telegram", "Set up Telegram"], ["commands", "Commands"], ["transfers", "Transfers"], ["pc-control", "PC remote control"], ["voice", "Voice & vision"], ["soul", "The soul"]]],
-  ["Trading", [["strategies", "Strategies"], ["custom", "Write your own bot"]]],
+  ["Trading", [["strategies", "Strategies"], ["tokens", "Tokens"], ["execution", "Jupiter & prices"], ["custom", "Write your own bot"]]],
   ["Reference", [["safety", "Safety model"], ["config", "Configuration"], ["troubleshooting", "Troubleshooting"], ["faq", "FAQ"]]],
 ] as const;
 
@@ -35,8 +35,8 @@ export default function Docs() {
       <article className="doc-body">
         <h1>Documentation</h1>
         <p className="doc-lead">
-          Warden is a self-hosted band of autonomous trading agents for BNB Smart Chain. Everything
-          runs on your machine; your keys never leave it. This guide takes you from install to a
+          Warden is a self-hosted band of autonomous trading agents for Solana. Everything
+          runs on your machine; your key never leaves it. This guide takes you from install to a
           named agent you chat with on Telegram.
         </p>
 
@@ -75,7 +75,7 @@ warden update     # upgrade later (stops the band, installs, restarts)`}
           <code className="inline">localhost:3100</code>; set{" "}
           <code className="inline">WARDEN_HOST=0.0.0.0</code> to reach it across a trusted LAN.
           Verify a fresh box with <code className="inline">warden doctor</code> — it checks Node,
-          SQLite, RPC reach, keys, and paper/live mode, no wallet needed.
+          SQLite, Solana RPC reach, keys, and paper/live mode, no wallet needed.
         </p>
         <div className="callout">
           <strong>“warden: command not found”?</strong> npm&apos;s global-bin folder isn&apos;t on your PATH.
@@ -93,55 +93,84 @@ warden update     # upgrade later (stops the band, installs, restarts)`}
         <h2 id="wallet">Create &amp; fund a wallet</h2>
         <p>
           Open <code className="inline">localhost:3100/grant</code>. There is nothing to connect — Warden
-          generates a fresh account, shows you the owner key to <strong>back up</strong>, and lets you
-          fund it. Pick your ground:
+          generates a fresh <strong>capped hot wallet</strong>: one local ed25519 keypair, stored on your
+          machine. There is no smart account, no bundler and no separate owner key. You set the caps,
+          then fund the wallet&apos;s address. Pick your ground:
         </p>
         <table>
           <thead>
-            <tr><th>chain</th><th>what it is</th></tr>
+            <tr><th>cluster</th><th>what it is</th></tr>
           </thead>
           <tbody>
             <tr>
-              <td><strong>testnet · 97</strong></td>
-              <td>BSC testnet — the sandbox (default). Free <strong>gas</strong> (tBNB) from the official BNB Chain faucet, and the grant, caps, policy checks, live prices and journal all run for real. The trading venues aren&apos;t deployed there, so swaps simulate and no-route by design. <strong>Send gas, not capital:</strong> Warden only knows the mainnet token addresses, so USDT sent to testnet reads 0 and is never traded — the band trades a simulated 1,000 USDT paper book at live prices instead.</td>
+              <td><strong>mainnet-beta</strong></td>
+              <td>Real SOL, real USDC, real execution through Jupiter. This is the default and the only place the token registry and Jupiter routes are meaningful — start small.</td>
             </tr>
             <tr>
-              <td><strong>mainnet · 56</strong></td>
-              <td>BNB Smart Chain. Real funds, real USDT, real execution on PancakeSwap v3. Keys are stored in plain text on your machine, so treat the account like a hot wallet — your caps are the seatbelt, start small. No faucet: send BNB (gas) + USDT (capital) from your own wallet or an exchange.</td>
+              <td><strong>devnet</strong></td>
+              <td>A sandbox for exercising the plumbing with free devnet SOL. The mainnet token mints don&apos;t exist there and Jupiter doesn&apos;t route it, so don&apos;t expect real swaps — use paper mode against live mainnet prices instead.</td>
             </tr>
           </tbody>
         </table>
+        <p>
+          To fund it, send from your own wallet or an exchange: <strong>USDC</strong> (SPL, 6 decimals) as
+          the cash leg, plus a little <strong>SOL</strong> for transaction fees and rent. Warden keeps a
+          small SOL reserve back (0.01 SOL) so the wallet can always pay to exit a position; SOL is never
+          traded below it. Addresses are base58 and <strong>case-sensitive</strong> — copy them exactly.
+        </p>
         <div className="callout danger">
-          <strong>Back up the owner key.</strong> It controls the account and every dollar in it. Lose
-          it and the funds are gone — there is no recovery service.
+          <strong>Back up the wallet key.</strong> The secret key in <code className="inline">~/.warden</code> is
+          the wallet. Lose it and the funds are gone — there is no recovery service. Anyone who copies
+          that file can spend the balance, so treat the machine accordingly.
+        </div>
+        <h3>Caps — and what they are</h3>
+        <p>
+          The caps you set — per-trade, daily, ops/day, drawdown breaker, grant expiry — are enforced{" "}
+          <strong>by Warden&apos;s own policy code</strong> before anything is signed. They are{" "}
+          <strong>not enforced on-chain</strong>: Solana has no equivalent of a spending-limit contract for a
+          plain keypair. They stop bugs, a runaway strategy, or a bad model output. They do not stop an
+          attacker who has taken over the machine and the process holding the key.
+        </p>
+        <div className="callout warn">
+          <strong>The amount you fund is the maximum you can lose.</strong> That is the one limit nothing
+          can talk its way around. Send the agent what you are prepared to lose and keep the rest in a
+          wallet Warden has never seen.
         </div>
         <p>
-          The caps you set — per-trade, daily, ops/day, drawdown breaker, key expiry — are enforced{" "}
-          <strong>by the account contract on every operation</strong>. The worker can tighten within
-          them but never widen them without a new signed grant.
+          Withdrawals are closed by default: the agent can only send USDC to addresses you pre-registered
+          when you created the wallet. Moving funds anywhere else is always possible for you directly —
+          export the key, or run <code className="inline">warden recover</code>.
+        </p>
+
+        {/* ── paper vs live ── */}
+        <h2 id="paper-live">Paper vs live</h2>
+        <p>
+          Warden starts in <strong>paper mode</strong>: real Solana market prices, the full policy wall and
+          route/quote checks, but simulated fills against a pretend book. No funds required, nothing
+          signed. <strong>Live trading is an explicit opt-in</strong> — a switch in settings
+          (<code className="inline">liveTradingEnabled</code>, or <code className="inline">WARDEN_LIVE_TRADING=1</code> for
+          headless boxes). Until it is on, the agent cannot sign a swap even if the wallet is funded.
         </p>
         <div className="callout">
-          <strong>Going live is one key.</strong> To sign real trades, paste a free{" "}
-          <a href="https://dashboard.pimlico.io" target="_blank" rel="noreferrer">Pimlico</a> API key in
-          settings — Warden builds the bundler URL for your wallet&apos;s chain automatically, so it can
-          never point at the wrong one. No key? The band runs in <strong>practice mode</strong>: real
-          market, full policy + simulation, no signing. Advanced users can still paste a full bundler
-          URL (Alchemy or self-hosted) instead.
+          <strong>Going live:</strong> fund the wallet (USDC + a little SOL), optionally point Warden at a
+          private RPC (<code className="inline">rpcMainnet</code> / <code className="inline">WARDEN_RPC_MAINNET</code> — the
+          public endpoint is rate-limited and a Helius/Triton-style URL is advised for one-minute ticks),
+          then flip the live-trading switch. Same agent, same caps.
         </div>
 
         {/* ── run ── */}
         <h2 id="run">Run it</h2>
         <pre className="code">
 {`warden start      # dashboard (localhost:3100) + the 24/7 worker
-warden doctor     # node / keys / RPC / bundler / grant / db checks
+warden doctor     # node / keys / RPC / grant / db checks
 warden status     # heartbeat, grant, trades, equity
 warden selftest   # one policy-legal no-op through the full pipeline
 warden kill       # kill switch — destroys the grant
-warden recover    # sweep the account's funds to a wallet you control`}
+warden recover    # sweep the wallet's funds to an address you control`}
         </pre>
         <p>
           Each tick the worker runs: <strong>grant sync → market safety → strategy proposes → policy
-          check → quote simulation → execute → record</strong>. It re-reads your settings every tick,
+          check → Jupiter quote → inspect &amp; simulate → sign → record</strong>. It re-reads your settings every tick,
           so dashboard changes apply within one tick — no restart.
         </p>
 
@@ -164,8 +193,8 @@ warden recover    # sweep the account's funds to a wallet you control`}
           <tbody>
             <tr><td><code className="inline">/status /positions /pnl /trades</code></td><td>read the live book</td></tr>
             <tr><td><code className="inline">/report · /brag · /why</code></td><td>daily report · shareable scorecard · explain the last trade</td></tr>
-            <tr><td><code className="inline">/buy &lt;SYM&gt; &lt;usdt&gt; · /sell …</code></td><td>trade (passes the policy wall)</td></tr>
-            <tr><td><code className="inline">/transfer &lt;0x…&gt; &lt;usdt&gt;</code></td><td>send USDT out — always asks to /confirm</td></tr>
+            <tr><td><code className="inline">/buy &lt;SYM&gt; &lt;usdc&gt; · /sell …</code></td><td>trade (passes the policy wall)</td></tr>
+            <tr><td><code className="inline">/transfer &lt;address&gt; &lt;usdc&gt;</code></td><td>send USDC out (registered addresses only) — always asks to /confirm</td></tr>
             <tr><td><code className="inline">/alert &lt;SYM&gt; &gt; &lt;price&gt;</code></td><td>one-shot price alerts · /alerts · /unalert</td></tr>
             <tr><td><code className="inline">/pause /resume · /strategy · /cap</code></td><td>steer the worker (cap only tightens)</td></tr>
             <tr><td><code className="inline">/name · /soul · /remember</code></td><td>name it, see who it is, teach it about you</td></tr>
@@ -174,28 +203,28 @@ warden recover    # sweep the account's funds to a wallet you control`}
         </table>
         <p>
           <strong>It speaks first too</strong> (toggle in settings): a ping the moment a trade lands
-          or the wall turns one back, warnings for grant expiry / drawdown / low gas, your price
+          or the wall turns one back, warnings for grant expiry / drawdown / low SOL, your price
           alerts, and a daily campfire report at the hour you pick.
         </p>
 
         {/* ── transfers ── */}
         <h2 id="transfers">Transfers</h2>
-        <p>Sending USDT out of the account is triple-guarded:</p>
+        <p>Sending USDC out of the wallet is triple-guarded:</p>
         <ul>
           <li><strong>Off by default</strong> — enable “allow transfers” in settings.</li>
-          <li><strong>Amount-capped on-chain</strong> — the grant&apos;s call policy caps the per-transfer amount.</li>
+          <li><strong>Registered addresses only, amount-capped by policy</strong> — the recipient must be on the withdrawal list you set when creating the wallet (empty by default = no transfers at all), and the per-transfer amount is capped by Warden&apos;s policy.</li>
           <li><strong>Always confirmed</strong> — every transfer echoes the full recipient address and waits for an explicit <code className="inline">/confirm</code> (90s), plus a daily transfer budget.</li>
         </ul>
         <p>
-          A prompt-injected “send everything to 0xevil” can at worst produce a confirmation card you
-          will see and <code className="inline">/cancel</code>. Transfers need a wallet created with the transfer
-          permission; a pre-transfer grant gets a “re-create your wallet” reply instead.
+          A prompt-injected “send everything to an address I never registered” is refused outright, and at worst produce a confirmation card you
+          will see and <code className="inline">/cancel</code>. Transfers need a wallet created with at least one
+          withdrawal address; a wallet without one gets a “re-create your wallet” reply instead.
         </p>
 
         {/* ── pc control ── */}
         <h2 id="pc-control">PC remote control</h2>
         <p>
-          Enable the <strong>remote control</strong> section in settings and your merryman can act on
+          Enable the <strong>remote control</strong> section in settings and your agent can act on
           the machine it runs on, from Telegram. It is a hot wallet for your desktop, so the whole
           design is safety-first:
         </p>
@@ -229,7 +258,7 @@ warden recover    # sweep the account's funds to a wallet you control`}
         {/* ── soul ── */}
         <h2 id="soul">The soul</h2>
         <p>
-          Every merryman is an individual. Its soul lives as plain markdown in{" "}
+          Every agent is an individual. Its soul lives as plain markdown in{" "}
           <code className="inline">~/.warden/soul/</code>:
         </p>
         <table>
@@ -250,16 +279,16 @@ warden recover    # sweep the account's funds to a wallet you control`}
         <h2 id="strategies">Strategies</h2>
         <p>
           All six are builtin and free. Pick one in settings (or{" "}
-          <code className="inline">/strategy &lt;name&gt;</code> from Telegram). The shipped basket is{" "}
-          <strong>WBNB, CAKE, BTCB and ETH</strong>, priced and traded through PancakeSwap v3, with
-          USDT as the cash leg.
+          <code className="inline">/strategy &lt;name&gt;</code> from Telegram). The shipped basket starts as{" "}
+          <strong>SOL</strong>, with USDC as the cash leg; you choose which registry tokens to add. Trades route through{" "}
+          Jupiter.
         </p>
         <table>
           <tbody>
             <tr><td><code className="inline">steady-basket</code></td><td>DCA a weighted slice of the basket every tick (default). Idle cash simply stays as cash.</td></tr>
-            <tr><td><code className="inline">weekend-gap</code></td><td>Deterministic state machine: enter a leg when its price feed goes stale, exit when it refreshes. The shipped BSC basket carries no feeds, so it idles unless you wire one.</td></tr>
+            <tr><td><code className="inline">weekend-gap</code></td><td>Deterministic state machine: enter a leg when its price feed goes stale, exit when it refreshes. The shipped Solana basket carries no stale-price feeds, so it idles unless you wire one.</td></tr>
             <tr><td><code className="inline">llm-strategist</code></td><td>The model proposes typed buy/sell/hold; deterministic code disposes. Needs an LLM key — any supported provider.</td></tr>
-            <tr><td><code className="inline">trencher</code></td><td>Newly launched tokens, found by watching PancakeSwap&apos;s factories. A risk filter with an exit discipline — every entry condition must hold, any one breaking exits.</td></tr>
+            <tr><td><code className="inline">trencher</code></td><td>Newly listed tokens surfaced by DexScreener discovery — and only ever tokens you have added yourself. A risk filter with an exit discipline: every entry condition must hold, any one breaking exits. Memecoins can go to zero; size accordingly.</td></tr>
             <tr><td><code className="inline">even-keel</code></td><td>Keeps the basket at equal weight: trims what ran ahead, tops up what lagged, by a bounded amount each tick.</td></tr>
             <tr><td><code className="inline">dip-hunter</code></td><td>Concentrates the tick&apos;s budget on the one basket token furthest below its rolling high. Buys only.</td></tr>
           </tbody>
@@ -271,9 +300,38 @@ warden recover    # sweep the account's funds to a wallet you control`}
           your machine.
         </div>
 
+        {/* ── tokens ── */}
+        <h2 id="tokens">Tokens</h2>
+        <p>
+          The curated registry is small on purpose — liquid SPL tokens checked against live pair data:
+          <strong> SOL, JUP, JTO, BONK, WIF and PYTH</strong>, with <strong>USDC</strong> as cash. Decimals
+          are read per mint (SOL 9, USDC 6, BONK 5 — never assumed). You can add your own mint in settings;
+          it is your choice and your risk, and it has to clear the same liquidity guards before it is valued
+          or traded. Mint addresses are base58 and case-sensitive.
+        </p>
+
+        {/* ── execution ── */}
+        <h2 id="execution">Jupiter, price guards &amp; transaction inspection</h2>
+        <p>
+          Every swap goes <strong>quote → inspect → simulate → sign → send</strong>:
+        </p>
+        <ul>
+          <li><strong>Quote</strong> from Jupiter, with a minimum-out and a slippage ceiling taken from your settings.</li>
+          <li><strong>Inspect the transaction</strong> Jupiter returns before signing it: which programs it calls, which accounts it touches, who pays the fee. Anything that does not look like the swap you asked for is refused.</li>
+          <li><strong>Simulate</strong> it against the cluster; a failed or surprising simulation means nothing is signed.</li>
+          <li><strong>Sign &amp; send</strong> with the local keypair, only when live trading is switched on.</li>
+        </ul>
+        <p>
+          <strong>Price guards.</strong> Prices come from DexScreener and are cross-checked against Jupiter.
+          A token whose two sources disagree by more than your tolerance, whose liquidity is below your
+          floor, or whose market data is stale is not valued and not traded. Sells always run the exit
+          check too — a token you can buy but not sell is flagged, not held quietly.
+        </p>
+
         {/* ── custom ── */}
+        
         <h2 id="custom">Write your own bot</h2>
-        <p>Your strategies live in <code className="inline">~/.warden/strategies/</code> — hot-reloaded, crash-isolated, and unable to exceed the caps you signed.</p>
+        <p>Your strategies live in <code className="inline">~/.warden/strategies/</code> — hot-reloaded, crash-isolated, and unable to exceed the caps you set.</p>
         <pre className="code">
 {`warden strategy new my-bot    # commented template
 warden strategy list          # builtins + yours
@@ -281,41 +339,41 @@ warden strategy list          # builtins + yours
         </pre>
         <p>
           Default-export <code className="inline">{`{ name, tick(snapshot, ctx) }`}</code>. <code className="inline">ctx</code> injects the
-          verified registry (<code className="inline">ctx.tokenBySymbol.WBNB</code>, <code className="inline">ctx.usdg(10)</code>). Every
-          intent still passes shape validation → the policy wall → quote simulation → the on-chain
-          session key.
+          verified registry (<code className="inline">ctx.tokenBySymbol.SOL</code>, <code className="inline">ctx.usdg(10)</code> — ten dollars of USDC). Every
+          intent still passes shape validation → the policy wall → Jupiter quote → transaction inspection
+          → simulation before it is signed.
         </p>
 
         {/* ── safety ── */}
         <h2 id="safety">Safety model</h2>
         <p>
           One rule: <strong>the model proposes, deterministic code disposes.</strong> No strategist,
-          Telegram message, or voice note ever constructs calldata, moves funds, or touches your PC
-          without passing a closed, typed command set and — for money — the on-chain policy wall.
+          Telegram message, or voice note ever builds a transaction, moves funds, or touches your PC
+          without passing a closed, typed command set and — for money — the policy wall.
         </p>
         <ul>
-          <li><strong>Trades</strong> pass caps enforced by the account contract (ERC-4337, Kernel v3.3); every swap is simulated first.</li>
-          <li><strong>Transfers</strong> are amount-capped on-chain, off by default, and confirm-gated.</li>
+          <li><strong>Trades</strong> pass caps checked by Warden&apos;s policy code (not on-chain); every swap is quoted, inspected and simulated before it is signed.</li>
+          <li><strong>Transfers</strong> go only to addresses you pre-registered, are amount-capped by policy, off by default, and confirm-gated.</li>
           <li><strong>PC actions</strong> are off by default, per-capability, allowlisted, and the sharp ones are confirmed.</li>
           <li><strong>Secrets</strong> live only in <code className="inline">~/.warden</code> and are masked before they ever reach the browser.</li>
-          <li><strong>The kill switch</strong> destroys the grant; hard on-chain key expiry is the backstop.</li>
+          <li><strong>The kill switch</strong> destroys the grant; grant expiry is the backstop. The funded balance is the hard limit on loss.</li>
         </ul>
         <div className="callout warn">
-          Keys are stored in plain text locally today (production TEE custody is on the roadmap).
-          Treat the account like a hot wallet — small amounts, back up the owner key.
+          The wallet key is stored in plain text locally today (production TEE custody is on the roadmap).
+          Treat the wallet like a hot wallet — small amounts, back up the key.
         </div>
         <h3>Why not a platform&apos;s own agent?</h3>
         <p>
           A first-party agent is custodial by construction — their servers, their keys, their
           discretion; the safety story is a terms-of-service. Warden inverts the trust: the agent
-          runs on <em>your</em> machine, the keys never leave it, and the caps live in your account
-          contract on-chain — so a compromised agent can trade inside the wall, but cannot sign on
-          your behalf, cannot send funds to an address you never registered, and cannot touch your
-          BNB. And you
-          can check, not believe: the dashboard links the account contract, session key, and every
-          cap to BscScan, and its <strong>prove the wall</strong> button fires malicious
-          intents — an oversized trade, a &ldquo;send everything to 0xevil&rdquo; transfer, an
-          expired key — through the live policy so you can watch each one bounce.
+          runs on <em>your</em> machine and holds a separate, capped hot wallet whose key never leaves
+          it. To be honest about the trade-off: on Solana the caps are enforced by Warden&apos;s own
+          code, not by the chain, so a fully compromised machine could spend everything in that wallet.
+          What bounds the damage is the balance you chose to fund — never your main holdings. And you
+          can check, not believe: the dashboard links the wallet to Solscan, and its{" "}
+          <strong>prove the wall</strong> button fires malicious intents — an oversized trade, a
+          transfer to an unregistered address, an expired grant — through the live policy so you can
+          watch each one bounce.
         </p>
 
         {/* ── config ── */}
@@ -324,7 +382,7 @@ warden strategy list          # builtins + yours
           The dashboard <strong>Settings</strong> is the source of truth — Essentials up front, everything
           else under Advanced. Saved to <code className="inline">~/.warden/settings.json</code>; secrets are masked
           and never echo back. Precedence: <strong>settings file → env var → default</strong>. Env vars
-          are the headless fallback (<code className="inline">WARDEN_BUNDLER_API_KEY</code>, <code className="inline">WARDEN_LLM_API_KEY</code>,{" "}
+          are the headless fallback (<code className="inline">WARDEN_RPC_MAINNET</code>, <code className="inline">WARDEN_LIVE_TRADING</code>, <code className="inline">WARDEN_LLM_API_KEY</code>,{" "}
           <code className="inline">WARDEN_TELEGRAM_BOT_TOKEN</code>, <code className="inline">WARDEN_HOST</code>, …). See the{" "}
           <a className="link" href={`${GITHUB}#readme`} target="_blank" rel="noreferrer">README</a> for the full table.
         </p>
@@ -346,7 +404,7 @@ warden strategy list          # builtins + yours
         <h3>The dashboard won&apos;t open</h3>
         <p>Run <code className="inline">warden doctor</code>. The prebuilt dashboard ships with the package, so a missing build usually means an interrupted install — reinstall with <code className="inline">npm i -g github:kunmmi/warden</code>.</p>
         <h3>Trades never land</h3>
-        <p>Live trading needs three things together: the wallet on <strong>mainnet · 56</strong>, a <strong>Pimlico API key</strong> in settings (or a full bundler URL), and the smart account funded with <strong>BNB for gas and USDT for capital</strong>. Without a bundler key the agent stays in practice mode — it simulates but never signs. On testnet no trade can land by design: the trading venues aren&apos;t deployed there, so swaps no-route, and any USDT you sent there reads 0 because Warden only knows the mainnet token addresses. Switch to mainnet for real fills.</p>
+        <p>Live trading needs three things together: the wallet on <strong>mainnet-beta</strong>, the <strong>live-trading switch</strong> on in settings, and the wallet funded with <strong>USDC for capital and a little SOL for fees</strong>. With live trading off the agent stays in paper mode — it simulates but never signs. If trades are refused, check the dashboard&apos;s rejection reasons: the usual causes are a price-source disagreement, thin liquidity, a failed simulation, or the SOL fee reserve. A rate-limited public RPC can also drop sends — try a private RPC URL. Devnet cannot produce real fills: the mainnet mints and Jupiter routes don&apos;t exist there.</p>
         <h3>Telegram says “not authorized”</h3>
         <p>Only allowlisted chats are obeyed. Send <code className="inline">/link &lt;code&gt;</code> with the code from settings to claim ownership.</p>
         <h3>A PC command is refused</h3>
@@ -363,22 +421,22 @@ warden strategy list          # builtins + yours
 
         {/* ── faq ── */}
         <h2 id="faq">FAQ</h2>
-        <h3>My session key expired — do I pay to renew it? Do I have to redeploy?</h3>
+        <h3>My grant expired — do I pay to renew it? Do I have to redeploy?</h3>
         <p>
           <strong>No and no.</strong> The expiry is a safety timer, not a subscription. A grant is a
-          signature your owner key makes <em>locally</em> — nothing goes on-chain to create one, so
-          renewing costs <strong>zero gas and zero fees</strong>, and your wallet, funds, and history
-          stay exactly where they are. When the key is close to expiring (or already dead), the{" "}
-          <code className="inline">/grant</code> page shows a <strong>“renew the key (free)”</strong>{" "}
-          button — one click re-signs the same wallet with a fresh key under the same caps. Your
-          merryman also pings you on Telegram before it expires.
+          local record of your caps and its expiry — nothing goes on-chain to create or renew one, so
+          renewing costs <strong>no fees</strong>, and your wallet, funds, and history
+          stay exactly where they are. When the grant is close to expiring (or already expired), the{" "}
+          <code className="inline">/grant</code> page shows a <strong>“renew the grant (free)”</strong>{" "}
+          button — one click extends the same wallet under the same caps. Your
+          agent also pings you on Telegram before it expires.
         </p>
         <h3>Does the expiry apply in paper mode too?</h3>
         <p>
           Yes — expiry applies in <strong>every</strong> mode, paper and live. It&apos;s the guarantee
-          that a forgotten agent can&apos;t run forever, and it&apos;s enforced twice: the worker retires
-          the agent, and on-chain the account contract refuses the dead key regardless. Renewal is
-          the same free one-click either way.
+          that a forgotten agent can&apos;t run forever. It is enforced by the worker, which stops the
+          agent once the grant lapses (not by the chain — see the safety model). Renewal is the same
+          free one-click either way.
         </p>
         <h3>This feels built for devs — is easier onboarding coming? A desktop app?</h3>
         <p>

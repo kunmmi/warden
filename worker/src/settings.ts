@@ -3,7 +3,7 @@
  * The file is re-read every tick (cheap; it's tiny) so changes made in the
  * web UI apply without a restart. `configKey()` fingerprints the connection
  * fields — when it changes, the runner drops the armed agent and re-arms with
- * the new bundler/RPC; trading fields rebuild the strategy in place.
+ * the new RPC / live-trading switch; trading fields rebuild the strategy in place.
  */
 
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
@@ -17,10 +17,12 @@ import {
 import { ensureHome, homePaths } from "./home";
 
 export interface ResolvedConfig {
-  bundlerApiKey: string | undefined;
-  bundlerUrl: string | undefined;
   rpcMainnet: string | undefined;
-  rpcTestnet: string | undefined;
+  rpcDevnet: string | undefined;
+  jupiterApiKey: string | undefined;
+  liveTradingEnabled: boolean;
+  priorityFeeMicroLamports: number;
+  maxPriceImpactBps: number;
   groqApiKey: string | undefined;
   groqModel: string;
   anthropicApiKey: string | undefined;
@@ -32,26 +34,23 @@ export interface ResolvedConfig {
   llmBaseUrl: string | undefined;
   /** Model override for the selected provider; undefined = provider default. */
   llmProviderModel: string | undefined;
-  rialtoApiKey: string | undefined;
-  rialtoApiKeyHeader: string;
-  breakerAddress: `0x${string}` | undefined;
   paperTradingEnabled: boolean;
   paperStartUsdg: number;
   /** Builtin name, or a user strategy filename (strategies/<name>.ts). */
   strategy: string;
-  /** PancakeSwap v3 is the only execution venue — see D008 in docs/DECISIONS.md. */
-  swapVenue: "pancakeswap";
+  /** Jupiter is the only execution venue. */
+  swapVenue: "jupiter";
   slippageBps: number;
   perfFeeBps: number;
   tickSeconds: number;
   basketSymbols: string[];
-  /** Owner-added ERC-20s (memecoins). Shape-checked; still gated by the grant. */
+  /** Owner-added SPL tokens (memecoins). Shape-checked; still need liquidity to be priced. */
   customTokens: CustomToken[];
   /** USD depth below which a token is refused a price (manipulation guard). */
   minPoolLiquidityUsdg: number;
-  /** Spot-vs-TWAP band, bps, above which a price is refused. */
+  /** Cross-source price disagreement, bps, above which a price is refused. */
   maxPriceDivergenceBps: number;
-  /** Poll Bitquery for new pairs and report them. Never trades. */
+  /** Poll DexScreener for new tokens and report them. Never trades. */
   discoveryEnabled: boolean;
   discoveryIntervalMin: number;
   /** Scout mode: may the agent buy tokens it cannot price? Off by default. */
@@ -66,13 +65,8 @@ export interface ResolvedConfig {
   llmModel: string;
   llmIntervalMin: number;
   llmMaxActionUsdg: number;
-  /** Virtuals API key (secret) — streams agent activity to its Virtuals page. */
-  virtualsApiKey: string | undefined;
-  bitqueryApiKey: string | undefined;
-  /** Hosted-gateway auth token — opens the gateway's LLM + Bitquery route. */
+  /** Hosted-gateway auth token — opens the gateway's hosted LLM route. */
   gatewayToken: string | undefined;
-  /** Master switch for Virtuals Terminal streaming (off by default). */
-  virtualsEnabled: boolean;
   telegramBotToken: string | undefined;
   telegramEnabled: boolean;
   telegramControlEnabled: boolean;
@@ -169,13 +163,9 @@ export function mergeSettings(
 ): ResolvedConfig {
   const d = SETTINGS_DEFAULTS;
 
-  const rawBreaker = str(file.breakerAddress, env.WARDEN_BREAKER_ADDRESS);
-  const breakerAddress =
-    rawBreaker && /^0x[0-9a-fA-F]{40}$/.test(rawBreaker) ? (rawBreaker as `0x${string}`) : undefined;
-
   // Owner-added tokens. Shape-validated here (address/symbol/decimals) — depth
   // and manipulation checks happen on-chain at price time, and the grant still
-  // has to be re-signed before any of these can actually be traded. Duplicates
+  // must also be SELECTED in the basket before any strategy trades it. Duplicates
   // and anything malformed are dropped silently rather than poisoning the set.
   //
   // Resolved BEFORE the basket, because the basket is allowed to name them.
@@ -183,7 +173,7 @@ export function mergeSettings(
   const customTokens = (Array.isArray(file.customTokens) ? file.customTokens : [])
     .filter(isValidCustomToken)
     .filter((t) => {
-      const key = t.address.toLowerCase();
+      const key = t.address; // base58 is case-sensitive — never fold it
       if (seenTokens.has(key)) return false;
       seenTokens.add(key);
       return true;
@@ -202,10 +192,9 @@ export function mergeSettings(
   const basketSymbols = fileSymbols.length > 0 ? fileSymbols : d.basketSymbols;
 
   return {
-    bundlerApiKey: str(file.bundlerApiKey, env.WARDEN_BUNDLER_API_KEY),
-    bundlerUrl: str(file.bundlerUrl, env.WARDEN_BUNDLER_URL),
+    jupiterApiKey: str(file.jupiterApiKey, env.WARDEN_JUPITER_API_KEY),
     rpcMainnet: str(file.rpcMainnet, env.WARDEN_RPC_MAINNET),
-    rpcTestnet: str(file.rpcTestnet, env.WARDEN_RPC_TESTNET),
+    rpcDevnet: str(file.rpcDevnet, env.WARDEN_RPC_DEVNET),
     groqApiKey: str(file.groqApiKey, env.GROQ_API_KEY),
     groqModel: str(file.groqModel, env.WARDEN_GROQ_MODEL, d.groqModel)!,
     anthropicApiKey: str(file.anthropicApiKey, env.ANTHROPIC_API_KEY),
@@ -213,10 +202,10 @@ export function mergeSettings(
     llmApiKey: str(file.llmApiKey, env.WARDEN_LLM_API_KEY),
     llmBaseUrl: str(file.llmBaseUrl, env.WARDEN_LLM_BASE_URL),
     llmProviderModel: str(file.llmProviderModel, env.WARDEN_LLM_PROVIDER_MODEL),
-    rialtoApiKey: str(file.rialtoApiKey, env.WARDEN_RIALTO_API_KEY),
-    rialtoApiKeyHeader: str(file.rialtoApiKeyHeader, env.WARDEN_RIALTO_API_KEY_HEADER, d.rialtoApiKeyHeader)!,
-    breakerAddress,
     paperTradingEnabled: bool(file.paperTradingEnabled, env.WARDEN_PAPER_TRADING, d.paperTradingEnabled),
+    liveTradingEnabled: bool(file.liveTradingEnabled, env.WARDEN_LIVE_TRADING, d.liveTradingEnabled),
+    priorityFeeMicroLamports: num(file.priorityFeeMicroLamports, env.WARDEN_PRIORITY_FEE_MICROLAMPORTS, d.priorityFeeMicroLamports, 0, 10_000_000),
+    maxPriceImpactBps: num(file.maxPriceImpactBps, env.WARDEN_MAX_PRICE_IMPACT_BPS, d.maxPriceImpactBps, 10, 5_000),
     paperStartUsdg: num(file.paperStartUsdg, env.WARDEN_PAPER_START_USDG, d.paperStartUsdg, 1, 10_000_000),
     // Any sane token is a valid strategy name — builtins resolve directly,
     // everything else resolves to strategies/<name>.* (missing file = honest
@@ -225,7 +214,7 @@ export function mergeSettings(
       const v = str(file.strategy, env.WARDEN_STRATEGY);
       return v && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : d.strategy;
     })(),
-    swapVenue: oneOf(file.swapVenue, env.WARDEN_SWAP_VENUE, ["pancakeswap"], d.swapVenue),
+    swapVenue: oneOf(file.swapVenue, env.WARDEN_SWAP_VENUE, ["jupiter"], d.swapVenue),
     slippageBps: num(file.slippageBps, env.WARDEN_SLIPPAGE_BPS, d.slippageBps, 1, 5_000),
     perfFeeBps: num(file.perfFeeBps, env.WARDEN_PERF_FEE_BPS, d.perfFeeBps, 0, 5_000),
     tickSeconds: num(file.tickSeconds, env.WARDEN_TICK_SECONDS, d.tickSeconds, 15, 3_600),
@@ -244,10 +233,7 @@ export function mergeSettings(
     llmModel: str(file.llmModel, env.WARDEN_LLM_MODEL, d.llmModel)!,
     llmIntervalMin: num(file.llmIntervalMin, env.WARDEN_LLM_INTERVAL_MIN, d.llmIntervalMin, 1, 1_440),
     llmMaxActionUsdg: num(file.llmMaxActionUsdg, env.WARDEN_LLM_MAX_ACTION_USDG, d.llmMaxActionUsdg, 1, 100_000),
-    virtualsApiKey: str(file.virtualsApiKey, env.WARDEN_VIRTUALS_API_KEY),
-    bitqueryApiKey: str(file.bitqueryApiKey, env.BITQUERY_API_KEY),
     gatewayToken: str(file.gatewayToken, env.WARDEN_GATEWAY_TOKEN),
-    virtualsEnabled: bool(file.virtualsEnabled, env.WARDEN_VIRTUALS_ENABLED, d.virtualsEnabled),
     telegramBotToken: str(file.telegramBotToken, env.WARDEN_TELEGRAM_BOT_TOKEN),
     telegramEnabled: bool(file.telegramEnabled, env.WARDEN_TELEGRAM_ENABLED, d.telegramEnabled),
     telegramControlEnabled: bool(file.telegramControlEnabled, env.WARDEN_TELEGRAM_CONTROL, d.telegramControlEnabled),
@@ -316,21 +302,7 @@ export function patchSettingsFile(patch: Partial<WardenSettings>): WardenSetting
 
 /** Fingerprint of fields that require re-arming the executor when changed. */
 export function connectionKey(cfg: ResolvedConfig): string {
-  return [cfg.bundlerApiKey, cfg.bundlerUrl, cfg.rpcMainnet, cfg.rpcTestnet].join("|");
-}
-
-/**
- * Bundler URLs from Pimlico/Alchemy embed the chain id in the path (…/v2/97/rpc)
- * or a query param. If the URL names a BSC chain id that ISN'T the grant's,
- * every UserOp will fail with opaque errors — warn loudly at arm time.
- * Heuristic and advisory only: returns the mismatched id found in the URL, or
- * null when the URL is absent, matches, or names no known chain id.
- */
-export function bundlerChainMismatch(bundlerUrl: string | undefined, grantChainId: number): number | null {
-  if (!bundlerUrl) return null;
-  const ids = [...bundlerUrl.matchAll(/(?:\/|=)(56|97)(?:\/|$|&|\?)/g)].map((m) => Number(m[1]));
-  if (ids.length === 0) return null;
-  return ids.every((id) => id === grantChainId) ? null : ids.find((id) => id !== grantChainId)!;
+  return [cfg.jupiterApiKey, cfg.rpcMainnet, cfg.rpcDevnet, cfg.liveTradingEnabled ? "live" : "paper"].join("|");
 }
 
 /** Fingerprint of Telegram fields — the poller restarts when this changes. */
@@ -362,7 +334,7 @@ export function strategyKey(cfg: ResolvedConfig): string {
     // Owner-added tokens are part of the watch set, so a change here has to
     // rebuild it — otherwise a token added mid-run is never read or priced until
     // the next restart, and the owner sees nothing happen.
-    cfg.customTokens.map((t) => `${t.symbol}:${t.address.toLowerCase()}:${t.decimals}`).join(","),
+    cfg.customTokens.map((t) => `${t.symbol}:${t.address}:${t.decimals}`).join(","),
     cfg.buyPerTickUsdg,
     cfg.idleFloorUsdg,
     cfg.gapEnterBudgetUsdg,

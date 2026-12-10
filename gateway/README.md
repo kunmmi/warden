@@ -1,5 +1,8 @@
 # Merrymen AI gateway
 
+> **Status (Solana port): not ported.** This gateway verifies a holder's balance of an EVM token (via `viem`) and has a Bitquery route for Robinhood Chain discovery. Neither applies to the Solana build — warden now discovers new pairs through DexScreener polling and has no holder token. The gateway is not shipped in the npm package and is left as-is for reference; do not deploy it for warden without redesigning the claim flow for Solana wallets (ed25519 message signatures, SPL balances).
+
+
 The holder perk, done safely: a tiny server that lets **verified $MERRYMEN holders**
 run their agent's brain with **no API key and no signup** — while your upstream key
 stays server-side and never ships in the (open-source) client.

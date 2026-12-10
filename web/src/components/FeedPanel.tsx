@@ -63,7 +63,7 @@ export function FeedPanel() {
           <span>
             <b>{name}</b>{" "}
             <span className="ok">
-              permission wall raised — ≤{g.caps.perTradeUsdg} USDG/trade, ≤{g.caps.dailyUsdg}/day
+              grant armed — ≤{g.caps.perTradeUsdg} USDC/trade, ≤{g.caps.dailyUsdg}/day (enforced by the worker)
             </span>
           </span>
         </div>

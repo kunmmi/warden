@@ -1,8 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 /**
- * The dashboard has NO login and can move real funds (/api/recover sweeps to any
- * address; /api/grants is the kill switch; /api/settings repoints the bundler).
+ * The dashboard has NO login and can expose real funds (/api/recover reveals the
+ * agent's secret key; /api/grants is the kill switch; /api/settings holds the
+ * live-trading switch and the RPC/API keys).
  * Binding to localhost does NOT protect it: a web page you visit can fire
  * cross-origin requests at http://localhost:3100 from your own browser (CSRF),
  * and a DNS-rebinding attack can point an attacker domain at loopback so it
@@ -18,7 +19,7 @@ import { NextResponse, type NextRequest } from "next/server";
  *      like curl on your own machine) are allowed. Modern browsers always send
  *      this header, and an attacker page cannot forge it to "same-origin".
  *
- * Without this, a single unauthenticated cross-origin POST drains the account.
+ * Without this, a single unauthenticated cross-origin POST could arm, kill or reconfigure the agent.
  */
 
 /** True only for loopback + RFC1918 private + link-local hosts (never a public domain/IP). */

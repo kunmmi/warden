@@ -1,13 +1,26 @@
-import { bscChain } from "@warden/core";
+import {
+  SOLANA_MAINNET,
+  chainForId,
+  explorerAddressUrl,
+  explorerFor,
+  explorerTokenUrl,
+  explorerTxUrl,
+} from "@warden/core";
 
 /**
  * Explorer + RPC endpoints, taken from the shared chain definition.
  *
  * Read from packages/core rather than typed here so the phone cannot end up
- * pointing at a different chain — or a stale explorer — than the worker and the
- * dashboard. The site had exactly that bug: every receipt link 404'd because the
- * explorer host had been written from memory instead of read from the source.
+ * pointing at a different cluster — or a stale explorer — than the worker and the
+ * dashboard. Links are built with the core helpers because Solscan spells the
+ * cluster as a query suffix (`?cluster=devnet`), which a hand-built
+ * `${EXPLORER}/tx/${sig}` would silently drop.
  */
-export const EXPLORER = bscChain.blockExplorers.default.url;
-export const RPC_URL = bscChain.rpcUrls.default.http[0];
-export const CHAIN_ID = bscChain.id;
+export const CHAIN_ID = SOLANA_MAINNET;
+export const EXPLORER = explorerFor(CHAIN_ID);
+/** Public RPC; rate-limited. The phone only uses it to name a cluster, never to trade. */
+export const RPC_URL = chainForId(CHAIN_ID).rpcUrl;
+
+export const txUrl = (signature: string, chainId: number = CHAIN_ID) => explorerTxUrl(chainId, signature);
+export const addressUrl = (address: string, chainId: number = CHAIN_ID) => explorerAddressUrl(chainId, address);
+export const tokenUrl = (mint: string, chainId: number = CHAIN_ID) => explorerTokenUrl(chainId, mint);

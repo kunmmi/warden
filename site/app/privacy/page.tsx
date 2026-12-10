@@ -35,7 +35,8 @@ export default function Privacy() {
           machine</em> to those providers using the keys you supply:
         </p>
         <ul>
-          <li><strong>Blockchain RPC / bundler providers</strong> — to read chain state and submit transactions on BNB Smart Chain.</li>
+          <li><strong>Solana RPC provider</strong> — to read chain state and submit transactions.</li>
+          <li><strong>Jupiter</strong> and <strong>DexScreener</strong> — for swap quotes and market prices. They see the token mints and amounts being quoted and your IP address, as with any API call.</li>
           <li><strong>Your chosen LLM provider</strong> — if you set a key, for the strategist, chat, and (with an Anthropic key) vision. Message content you send is processed under that provider&apos;s terms.</li>
           <li><strong>Telegram</strong> — if you connect a bot, messages flow between you and your bot through Telegram under Telegram&apos;s terms.</li>
           <li><strong>Transcription provider</strong> — if you enable voice, your voice notes are sent to the endpoint you configure.</li>

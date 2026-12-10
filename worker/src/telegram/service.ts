@@ -83,7 +83,7 @@ export interface TelegramServiceDeps {
   /** Build a bounded TradeIntent and route it through processIntent. */
   submitTrade: (side: "buy" | "sell", symbol: string, usdg: number) => Promise<string>;
   /** Build a bounded transfer intent and route it through processIntent. */
-  submitTransfer: (to: `0x${string}`, usdg: number) => Promise<string>;
+  submitTransfer: (to: string, usdg: number) => Promise<string>;
   /** Delete the grant (kill switch). */
   kill: () => { ok: boolean; reason?: string };
   /** Mirror a /name change into the agents table (dashboard display). */
@@ -243,16 +243,12 @@ export function startTelegram(deps: TelegramServiceDeps): { stop: () => void } {
         cfg.anthropicApiKey,
         cfg.groqApiKey,
         cfg.llmApiKey,
-        cfg.bundlerApiKey,
-        cfg.rialtoApiKey,
+        cfg.jupiterApiKey,
         cfg.telegramTranscribeKey,
-        cfg.virtualsApiKey,
-        // The signed wallet grant custodies funds. Its 0x owner/session keys already
-        // match the shape-redactor, but the base64 `serialized` session-account blob
-        // does NOT — list all three explicitly so no tool output can exfiltrate them.
-        grant?.serialized,
-        grant?.demoOwnerPrivateKey,
-        grant?.demoSessionPrivateKey,
+        // The agent wallet's secret key custodies real funds. It is base58, so the
+        // shape-redactors for 0x keys would not catch it — list it explicitly so no
+        // tool output can exfiltrate it.
+        grant?.secretKey,
       ].filter((s): s is string => typeof s === "string" && s.length >= 8);
       const stopFlag = { stopped: false };
       agentRuns.set(msg.chatId, stopFlag);

@@ -1,4 +1,4 @@
-# merrymen mobile — native build plan
+# warden mobile — native build plan
 
 **Expo SDK 57 · React Native 0.86.2 · React 19.2.3** · genuinely native, no webview.
 
@@ -6,6 +6,28 @@
 > SDK 56 and is kept intact — its reasoning is worth reading and everything except
 > the version numbers still applies. The deltas are in "Moving to SDK 57" below,
 > and they override section 1 and the install list in section 2.
+
+> **Solana port (current state).** This plan was written when the app generated an
+> ERC-4337 grant (viem + ZeroDev, a secp256k1 owner key and a session key). That is
+> gone. The app is now a Solana companion:
+>
+> - one BIP-39 phrase derives ONE ed25519 agent keypair via SLIP-0010 at
+>   `m/44'/501'/0'/0'` (`src/crypto/mnemonic.ts`, pure JS: `@scure/bip39`,
+>   `@noble/hashes`, `@noble/curves/ed25519`, `@scure/base`; no `@solana/web3.js`
+>   in the bundle, so no Metro Node-shim work; `@solana/web3.js` is a devDependency
+>   used only to cross-check the derivation in tests);
+> - a grant is `StoredGrant` from `packages/core` built with `buildWall` — caps,
+>   expiry, withdrawal allowlist — plus the wallet `secretKey`; there is no smart
+>   account, bundler or session key, and **the caps are enforced by the worker's
+>   policy code, not on-chain**. The funded balance is the maximum loss;
+> - recovery shows the address and exports the base58 secret key / phrase for
+>   import into a Solana wallet app (no on-device sweep);
+> - viem, `@zerodev/*`, the `merkletreejs` Metro stub and the `@merrymen/recover`
+>   alias are removed. `warmCurve` warms ed25519 instead of secp256k1.
+>
+> Everything below is the original EVM-era analysis, kept for its Expo/RN/anti-jank
+> reasoning. Treat any mention of viem, ZeroDev, Kernel, the owner/session key,
+> Robinhood Chain or P-256/secp256k1 hardware keys as historical.
 
 Produced by parallel investigation of the four things that could each sink this
 independently: the real SDK/RN/React pairing, viem + ZeroDev under Hermes, key

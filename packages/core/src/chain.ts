@@ -1,94 +1,92 @@
-import { defineChain } from "viem";
-
 /**
- * BSC (BNB Smart Chain) constants.
- * ENTRYPOINT v07 and the INFRA addresses below were verified live on BSC
- * mainnet directly (eth_getCode / explorer lookup) in 2026-08. v06/v08 and the
- * testnet entries follow the same deterministic-deployment addresses used
- * across every EVM chain in this class — reprobe before relying on them for
- * anything security-critical.
- */
-
-export const bscChain = defineChain({
-  id: 56, // 0x38
-  name: "BNB Smart Chain",
-  nativeCurrency: { name: "BNB", symbol: "BNB", decimals: 18 },
-  rpcUrls: {
-    default: { http: ["https://bsc-dataseed.binance.org"] },
-  },
-  blockExplorers: {
-    default: {
-      name: "BscScan",
-      url: "https://bscscan.com",
-      apiUrl: "https://api.bscscan.com/api",
-    },
-  },
-  contracts: {
-    multicall3: { address: "0xcA11bde05977b3631167028862bE2a173976CA11" },
-  },
-});
-
-export const bscTestnet = defineChain({
-  id: 97, // 0x61
-  name: "BNB Smart Chain Testnet",
-  testnet: true,
-  nativeCurrency: { name: "BNB", symbol: "tBNB", decimals: 18 },
-  rpcUrls: {
-    default: { http: ["https://data-seed-prebsc-1-s1.binance.org:8545"] },
-  },
-  blockExplorers: {
-    default: {
-      name: "BscScan Testnet",
-      url: "https://testnet.bscscan.com",
-    },
-  },
-});
-
-/**
- * Resolve a chain object from a grant/selector chain id. Anything that isn't
- * the testnet id is treated as mainnet — the two BSC chains are the only
- * chains this product runs on.
- */
-export function chainForId(id: number): typeof bscChain | typeof bscTestnet {
-  return id === bscTestnet.id ? bscTestnet : bscChain;
-}
-
-/** Block-explorer base URL for a chain id (BscScan on both chains). */
-export function explorerFor(chainId: number): string {
-  return chainForId(chainId).blockExplorers!.default.url;
-}
-
-/**
- * Build the Pimlico bundler RPC for a chain from just an API key. The chain id
- * is stamped from the grant itself, so the URL can never point at the wrong
- * chain — the whole class of "testnet bundler with a mainnet grant" bugs the
- * mismatch guard exists for simply cannot happen on this path.
+ * Solana constants.
  *
- * Unused in v0 (no wallet/session-key path yet) — kept ready for v1.
+ * Solana has no numeric chain id. The integers below are warden's own labels for
+ * a cluster, kept as numbers because the store, the grant file and the dashboard
+ * all carry a `chainId` column that predates this port. 101 / 103 follow the
+ * ids the wallet-standard `solana:` namespace uses informally for mainnet-beta
+ * and devnet.
  */
-export function pimlicoBundlerUrl(chainId: number, apiKey: string): string {
-  return `https://api.pimlico.io/v2/${chainId}/rpc?apikey=${encodeURIComponent(apiKey)}`;
+
+export const SOLANA_MAINNET = 101;
+export const SOLANA_DEVNET = 103;
+
+export interface SolanaCluster {
+  id: number;
+  /** Cluster name as Solana explorers spell it in `?cluster=`. */
+  name: "mainnet-beta" | "devnet";
+  label: string;
+  testnet: boolean;
+  /** Public RPC. Rate-limited — a private RPC (Helius, Triton…) is advised for 1-minute ticks. */
+  rpcUrl: string;
+  nativeSymbol: "SOL";
 }
 
-/**
- * ERC-4337 EntryPoints. v07 confirmed deployed, verified, and actively
- * processing ZeroDev/Pimlico bundler traffic on BSC mainnet (2026-08).
- */
-export const ENTRYPOINT = {
-  v06: "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789",
-  v07: "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
-  v08: "0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108",
-} as const;
+export const solanaMainnet: SolanaCluster = {
+  id: SOLANA_MAINNET,
+  name: "mainnet-beta",
+  label: "Solana",
+  testnet: false,
+  rpcUrl: "https://api.mainnet-beta.solana.com",
+  nativeSymbol: "SOL",
+};
 
-/** Canonical infra — deterministic-deployment addresses, present on BSC mainnet 56. */
-export const INFRA = {
-  permit2: "0x000000000022D473030F116dDEE9F6B43aC78BA3",
-  create2Deployer: "0x4e59b44847b379578588920cA78FbF26c0B4956C",
-  multicall3: "0xcA11bde05977b3631167028862bE2a173976CA11",
-} as const;
+export const solanaDevnet: SolanaCluster = {
+  id: SOLANA_DEVNET,
+  name: "devnet",
+  label: "Solana Devnet",
+  testnet: true,
+  rpcUrl: "https://api.devnet.solana.com",
+  nativeSymbol: "SOL",
+};
+
+/** Resolve a cluster from a grant/selector id. Anything that isn't devnet is mainnet. */
+export function chainForId(id: number): SolanaCluster {
+  return id === SOLANA_DEVNET ? solanaDevnet : solanaMainnet;
+}
+
+const EXPLORER = "https://solscan.io";
+
+function clusterSuffix(chainId: number): string {
+  return chainId === SOLANA_DEVNET ? "?cluster=devnet" : "";
+}
+
+/** Explorer base URL (Solscan). Cluster is a query suffix, so use the helpers below to build links. */
+export function explorerFor(_chainId: number): string {
+  return EXPLORER;
+}
+
+export function explorerTxUrl(chainId: number, signature: string): string {
+  return `${EXPLORER}/tx/${signature}${clusterSuffix(chainId)}`;
+}
+
+export function explorerAddressUrl(chainId: number, address: string): string {
+  return `${EXPLORER}/account/${address}${clusterSuffix(chainId)}`;
+}
+
+export function explorerTokenUrl(chainId: number, mint: string): string {
+  return `${EXPLORER}/token/${mint}${clusterSuffix(chainId)}`;
+}
+
+/** Lamports per SOL. */
+export const LAMPORTS_PER_SOL = 1_000_000_000;
+
+/**
+ * Lamports kept back so the hot wallet can always pay fees and rent. A swap
+ * that would spend the last of the SOL strands every other position (no fee,
+ * no exit), so SOL is never traded below this floor.
+ */
+export const SOL_FEE_RESERVE_LAMPORTS = 10_000_000; // 0.01 SOL
 
 /** Data-source identifiers. */
 export const DATA = {
-  geckoTerminalSlug: "bsc",
-  dexScreenerChainId: "bsc",
+  dexScreenerChainId: "solana",
+  geckoTerminalSlug: "solana",
+} as const;
+
+/** Public, keyless endpoints. Both are free tiers with rate limits. */
+export const ENDPOINTS = {
+  /** Jupiter swap API v1 (quote + swap tx builder). */
+  jupiterApi: "https://lite-api.jup.ag/swap/v1",
+  dexScreenerApi: "https://api.dexscreener.com",
 } as const;

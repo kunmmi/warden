@@ -5,16 +5,16 @@
  * Install (no clone):   npm install -g warden        (or github:millw14/warden)
  * Then:                 warden onboard && warden start
  *
- *   warden onboard        interactive setup wizard (keys, strategy, basket)
+ *   warden onboard        interactive setup wizard (RPC, strategy, basket)
  *   warden start          run web + worker together
  *   warden doctor         diagnose the whole stack
  *   warden status         what the agent is doing right now
  *   warden strategy new   scaffold a custom strategy in ~/.warden/strategies
  *   warden strategy list  builtins + your strategies
  *   warden selftest       one policy-legal no-op through the full pipeline
- *   warden kill           terminal kill switch (deletes the grant)
+ *   warden kill           terminal kill switch (archives + deletes the grant)
  *   warden wallets        every wallet on this machine (live + archived) + balances
- *   warden recover        sweep the smart account's funds to a wallet you control
+ *   warden recover        export the agent key, or sweep its funds to a wallet you control
  *
  * Zero dependencies. All user data lives in ~/.warden (override with
  * WARDEN_HOME) — the install location stays disposable.
@@ -26,7 +26,7 @@ import { readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { banner, c, spinner, type as typeOut, withSpinner } from "./ui.mjs";
 
 // Where the PACKAGE lives (npm global dir or a checkout) — code, never data.
@@ -40,22 +40,30 @@ const GRANT = path.join(HOME, "grant.json");
 const HEARTBEAT = path.join(HOME, "heartbeat.json");
 const DB = path.join(HOME, "warden.db");
 const STRATEGIES = path.join(HOME, "strategies");
-// Every wallet this machine has armed — one file per smart account. grant.json is
+// Every wallet this machine has armed — one file per hot wallet. grant.json is
 // a single slot, so replacing or killing a wallet archives the old one here first
-// (with its owner key) instead of stranding whatever's still funded in it.
+// (with its secret key) instead of stranding whatever's still funded in it.
 const GRANTS_ARCHIVE = path.join(HOME, "grants");
 const PKG_STRATEGIES = path.join(ROOT, "strategies");
 const WELCOMED = path.join(HOME, ".welcomed");
 
-const RPC_MAINNET = "https://bsc-dataseed.binance.org";
-const RPC_TESTNET = "https://data-seed-prebsc-1-s1.binance.org:8545";
+const RPC_MAINNET = "https://api.mainnet-beta.solana.com";
+const RPC_DEVNET = "https://api.devnet.solana.com";
+const SOLANA_MAINNET = 101; // warden's own cluster labels (core/chain.ts)
+const SOLANA_DEVNET = 103;
+// Circle USDC: the one cash token. 6 decimals, same unit the whole worker counts in.
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const USDC_MINT_DEVNET = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
+const JUP_QUOTE_URL = `https://lite-api.jup.ag/swap/v1/quote?inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=100000000&slippageBps=50`;
+const DEXSCREENER_URL = `https://api.dexscreener.com/latest/dex/tokens/${WSOL_MINT}`;
+const BASE58_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/; // base58 — case-sensitive, never fold case
 const BUILTINS = ["steady-basket", "weekend-gap", "llm-strategist", "even-keel", "dip-hunter"];
-// tsx worker entry that rebuilds the Kernel account and sweeps it (warden recover).
+// tsx worker entry behind `warden recover export|sweep`.
 const RECOVER_CLI = path.join(ROOT, "worker", "src", "recover-cli.ts");
-const EXPLORER = {
-  56: "https://bscscan.com",
-  97: "https://testnet.bscscan.com",
-};
+const SOLSCAN = "https://solscan.io";
+const clusterSuffix = (chainId) => (chainId === SOLANA_DEVNET ? "?cluster=devnet" : "");
+const solscanAccount = (chainId, addr) => `${SOLSCAN}/account/${addr}${clusterSuffix(chainId)}`;
 
 const green = c.green;
 const red = c.red;
@@ -210,59 +218,88 @@ async function rpcCall(url, method, params = []) {
 
 // ───────────────────────────────────────────────────────── wallets/archive ──
 
-const USDG_ADDR = "0x55d398326f99059fF775485246999027B3197955"; // BSC USDT, 18 decimals (not Ethereum's 6)
-
 /** Copy the live grant into the archive before anything destroys it. */
 function archiveCurrentGrant() {
   try {
     const raw = readFileSync(GRANT, "utf8");
     const g = JSON.parse(raw.replace(/^﻿/, ""));
-    if (!g?.smartAccount) return null;
+    if (!g?.wallet || !g?.secretKey) return null;
     mkdirSync(GRANTS_ARCHIVE, { recursive: true, mode: 0o700 });
-    // Archived grant holds a plaintext OWNER KEY — owner-only perms (0600).
-    writeSecret(path.join(GRANTS_ARCHIVE, `${g.smartAccount.toLowerCase()}.json`), raw);
-    return g.smartAccount;
+    // Archived grant holds the plaintext agent SECRET KEY — owner-only perms (0600).
+    // Base58 is case-sensitive, so the address is used verbatim as the filename.
+    writeSecret(path.join(GRANTS_ARCHIVE, `${g.wallet}.json`), raw);
+    return g.wallet;
   } catch {
     return null; // nothing to keep
   }
 }
 
-/** Archived wallets that still carry their owner key (i.e. recoverable). */
+/** Archived wallets that still carry their secret key (i.e. recoverable). */
 async function archivedWallets() {
   try {
     const files = await readdir(GRANTS_ARCHIVE);
     return files
       .filter((f) => f.endsWith(".json"))
       .map((f) => readJson(path.join(GRANTS_ARCHIVE, f)))
-      .filter((g) => g && g.smartAccount);
+      .filter((g) => g && g.wallet);
   } catch {
     return [];
   }
 }
 
 const rpcFor = (s, chainId) =>
-  chainId === 97 ? (s.rpcTestnet ?? RPC_TESTNET) : (s.rpcMainnet ?? RPC_MAINNET);
+  chainId === SOLANA_DEVNET
+    ? (s.rpcDevnet || process.env.WARDEN_RPC_DEVNET || RPC_DEVNET)
+    : (s.rpcMainnet || process.env.WARDEN_RPC_MAINNET || RPC_MAINNET);
 
-async function usdgBalance(rpc, addr) {
-  const data = "0x70a08231" + addr.toLowerCase().replace(/^0x/, "").padStart(64, "0");
-  const r = await rpcCall(rpc, "eth_call", [{ to: USDG_ADDR, data }, "latest"]);
+/** Native SOL balance, in SOL. null if the RPC didn't answer. */
+async function solBalance(rpc, addr) {
+  const r = await rpcCall(rpc, "getBalance", [addr, { commitment: "confirmed" }]);
+  return typeof r?.value === "number" ? r.value / 1e9 : null;
+}
+
+/**
+ * USDC balance, in USDC (6dp). Sums every token account of the mint (jsonParsed),
+ * so it is exact in BigInt space before the single conversion. null if the RPC
+ * didn't answer — an unreadable wallet must never print as an empty one.
+ */
+async function usdcBalance(rpc, addr, chainId = SOLANA_MAINNET) {
+  const mint = chainId === SOLANA_DEVNET ? USDC_MINT_DEVNET : USDC_MINT;
+  const r = await rpcCall(rpc, "getTokenAccountsByOwner", [addr, { mint }, { encoding: "jsonParsed" }]);
+  if (!r || !Array.isArray(r.value)) return null;
   try {
-    // BSC USDT is 18dp — Number(BigInt(r)) directly would overflow float
-    // precision for realistic balances (same bug class as worker/src/index.ts's
-    // usdg() helper). Divide down to 6dp in BigInt space first, which is exact,
-    // then convert — 6dp-scaled USD amounts stay well within safe-integer range.
-    return Number(BigInt(r) / 10n ** 12n) / 1e6;
+    let raw = 0n;
+    for (const a of r.value) raw += BigInt(a?.account?.data?.parsed?.info?.tokenAmount?.amount ?? "0");
+    return Number(raw) / 1e6;
   } catch {
     return null;
   }
 }
 
-async function ethBalance(rpc, addr) {
-  const r = await rpcCall(rpc, "eth_getBalance", [addr, "latest"]);
+/** Is warden's live-trading master switch on? Mirrors the worker's file > env > default(off). */
+function liveTradingOn(s) {
+  if (typeof s.liveTradingEnabled === "boolean") return s.liveTradingEnabled;
+  const e = (process.env.WARDEN_LIVE_TRADING ?? "").toLowerCase();
+  return e === "1" || e === "true";
+}
+
+/** GET with a timeout; returns { ok, status, json } and never throws. */
+async function getJson(url, headers = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    return Number(BigInt(r)) / 1e18;
+    const res = await fetch(url, { headers, signal: controller.signal });
+    let json = null;
+    try {
+      json = await res.json();
+    } catch {
+      /* non-JSON body */
+    }
+    return { ok: res.ok, status: res.status, json };
   } catch {
-    return null;
+    return { ok: false, status: 0, json: null };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -278,36 +315,42 @@ async function wallets() {
   const seen = new Set();
   const list = [];
   const current = readJson(GRANT);
-  if (current?.smartAccount) {
+  if (current?.wallet) {
     list.push({ g: current, active: true });
-    seen.add(current.smartAccount.toLowerCase());
+    seen.add(current.wallet);
   }
   for (const g of await archivedWallets()) {
-    if (!seen.has(g.smartAccount.toLowerCase())) {
+    if (!seen.has(g.wallet)) {
       list.push({ g, active: false });
-      seen.add(g.smartAccount.toLowerCase());
+      seen.add(g.wallet);
     }
   }
 
   if (list.length === 0) {
     warn("no wallets on this machine yet.");
-    console.log(`  create one at ${bold("http://localhost:3100/grant")}\n`);
+    console.log(`  create one at ${bold("http://localhost:3100/grant")}
+`);
     return;
   }
 
   console.log();
   for (const { g, active } of list) {
     const rpc = rpcFor(s, g.chainId);
-    const [usdg, eth] = await Promise.all([usdgBalance(rpc, g.smartAccount), ethBalance(rpc, g.smartAccount)]);
-    const key = g.demoOwnerPrivateKey ? green("🔑 owner key on disk") : red("⚠ no owner key — not recoverable here");
-    console.log(`  ${active ? green("● active ") : dim("○ archived")}  ${bold(g.smartAccount)} ${dim(`· chain ${g.chainId}`)}`);
+    const [usdc, sol] = await Promise.all([usdcBalance(rpc, g.wallet, g.chainId), solBalance(rpc, g.wallet)]);
+    const key = g.secretKey ? green("🔑 secret key on disk") : red("⚠ no secret key — not recoverable here");
+    const net = g.chainId === SOLANA_DEVNET ? "devnet" : "mainnet-beta";
+    console.log(`  ${active ? green("● active ") : dim("○ archived")}  ${bold(g.wallet)} ${dim(`· ${net}`)}`);
     console.log(
-      `     ${bold(usdg === null ? "?" : `${usdg.toFixed(2)} USDG`)} · ${eth === null ? "?" : `${eth.toFixed(5)} ETH`}  ${key}`,
+      `     ${bold(usdc === null ? "?" : `${usdc.toFixed(2)} USDC`)} · ${sol === null ? "?" : `${sol.toFixed(4)} SOL`}  ${key}`,
     );
+    console.log(`     ${dim(solscanAccount(g.chainId, g.wallet))}`);
   }
   console.log(
-    `\n  ${c.gold(c.arrow)} ${dim("sweep funds out:")} ${bold("warden recover")}\n` +
-      `  ${c.gold(c.arrow)} ${dim("put one back to work:")} ${bold("http://localhost:3100/grant")} ${dim("→ restore a funded wallet")}\n`,
+    `
+  ${c.gold(c.arrow)} ${dim("move funds out:")} ${bold("warden recover sweep <your-address>")}
+` +
+      `  ${c.gold(c.arrow)} ${dim("put one back to work:")} ${bold("http://localhost:3100/grant")}
+`,
   );
 }
 
@@ -318,9 +361,9 @@ async function welcome() {
   await banner("your agent is ready");
   console.log(
     `  ${bold("set up.")} create your first agent:\n\n` +
-      `     ${bold(c.lime("warden onboard"))}   ${dim("set it up — bundler, keys, strategy, basket")}\n` +
+      `     ${bold(c.lime("warden onboard"))}   ${dim("set it up — RPC, strategy, basket (paper mode first)")}\n` +
       `     ${bold(c.lime("warden start"))}     ${dim("open the dashboard (localhost:3100) + start the worker")}\n\n` +
-      `  ${c.gold(c.arrow)} ${dim("your keys, your caps · bounded worst case · every trade simulated first")}\n` +
+      `  ${c.gold(c.arrow)} ${dim("your keys · loss bounded by what you fund · every swap simulated first · paper by default")}\n` +
       `  ${c.gold(c.arrow)} ${dim("learn more:")} ${bold("https://TODO-your-domain.example")}\n`,
   );
 }
@@ -348,12 +391,12 @@ async function maybeFirstRun(cmd) {
 // ─────────────────────────────────────────────────────────────── onboard ──
 
 async function onboard() {
-  await banner("set up your agent · trade the spread · keep the yield");
+  await banner("set up your agent · quote, inspect, simulate, then sign");
   console.log(
-    `  ${dim("your keys, your caps · bounded worst case · every trade simulated first")}\n` +
+    `  ${dim("your keys · loss bounded by what you fund · every swap simulated first · paper by default")}\n` +
       `  ${bold("Every step here is optional.")} Press Enter through them all and your agent\n` +
-      `  starts in ${green("paper mode")} — real live prices, simulated fills, zero funds. Add a\n` +
-      `  Pimlico key later (here or in the dashboard) whenever you want to trade for real.\n\n` +
+      `  starts in ${green("paper mode")} — real live prices, simulated fills, zero funds. Live\n` +
+      `  trading is OFF until you switch it on yourself (see the end of this wizard).\n\n` +
       `  Everything you tell me is stashed in ${dim(HOME)} — yours, outside the install.\n` +
       `  Blank answers keep what's saved. Ctrl+C to back out anytime.\n`,
   );
@@ -373,12 +416,17 @@ async function onboard() {
   const p = makePrompter();
   const keep = (has) => dim(has ? ` [saved — blank keeps it]` : ` [blank skips]`);
 
-  console.log(bold(`\n  ${c.arrow} 1/4 · go live`) + dim("  (optional — skip to stay in practice mode)"));
-  console.log(dim("  To place real trades, warden needs one key: a free ") + "Pimlico" + dim(" key that relays"));
-  console.log(dim("  your agent's transactions on-chain. Grab it at ") + bold("dashboard.pimlico.io") + dim(" → API Keys."));
-  console.log(dim("  Paste just the key — we build the right URL for your chain automatically."));
-  const bundlerKey = (await p.askSecret(`  Pimlico API key${keep(current.bundlerApiKey || current.bundlerUrl)}: `)).trim();
-  if (bundlerKey) current.bundlerApiKey = bundlerKey;
+  console.log(bold(`\n  ${c.arrow} 1/4 · connect to Solana`) + dim("  (optional — public endpoints work to start)"));
+  console.log(dim("  The public Solana RPC is rate-limited and will throttle a once-a-minute agent. A free private"));
+  console.log(dim("  RPC (") + bold("helius.dev") + dim(", Triton, QuickNode) is advised. Paste its full https URL — the key is part of it."));
+  const rpcUrl = (await p.ask(`  mainnet RPC URL${keep(current.rpcMainnet)}: `)).trim();
+  if (rpcUrl) {
+    if (/^https?:\/\//i.test(rpcUrl)) current.rpcMainnet = rpcUrl;
+    else warn("that doesn't look like an http(s) URL — ignoring it");
+  }
+  console.log(dim("  Jupiter is the swap venue. It works without a key; a free one (") + bold("portal.jup.ag") + dim(") raises the rate limit."));
+  const jupKey = (await p.askSecret(`  Jupiter API key${keep(current.jupiterApiKey)}: `)).trim();
+  if (jupKey) current.jupiterApiKey = jupKey;
 
   console.log(bold(`\n  ${c.arrow} 2/4 · give it a brain`) + dim("  (optional — free to test)"));
   // Mirrors packages/core/src/llm-providers.ts. Kept inline because this CLI is
@@ -445,7 +493,8 @@ async function onboard() {
   console.log(bold(`\n  ${c.arrow} 4/4 · the loot`) + dim("  (basket — equal-weighted)"));
   const symbols = knownSymbols();
   console.log(dim(`  available: ${symbols.join(" ")}`));
-  const basketNow = (current.basketSymbols ?? ["QQQ", "NVDA", "TSLA"]).join(",");
+  console.log(dim("  other tokens: add any base58 mint in /settings (liquidity floor applies — mints are case-sensitive)."));
+  const basketNow = (current.basketSymbols ?? ["SOL"]).join(",");
   const basket = (await p.ask(`  symbols, comma-separated [${basketNow}]: `)).trim();
   if (basket) {
     const chosen = basket.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
@@ -474,12 +523,17 @@ async function onboard() {
   console.log(`
 ${bold(`  ${c.arrow} next steps`)}
   1. ${bold("warden start")} — opens the dashboard at http://localhost:3100 + starts the worker
-  2. at ${bold("/grant")}, create your agent wallet — pick testnet 97 (practice) or mainnet 56 (real funds)
-  3. testnet ${bold("gas")} from the official faucet: ${dim("https://www.bnbchain.org/en/testnet-faucet")}
-     ${dim("gas only — USDG sent to a testnet account is never shown and never traded.")}
-     ${dim("mainnet: send BNB (gas) + USDG (capital) from your own wallet.")}
-  4. run a dry check: ${bold("warden selftest")}
+  2. at ${bold("/grant")}, create your agent wallet (a local capped hot wallet) and set its caps
+  3. ${bold("paper first.")} Out of the box nothing is signed: every approved trade is a simulated
+     fill at live prices. Watch it for a while — the scoreboard is honest about paper vs live.
+  4. run a dry check: ${bold("warden selftest")} ${dim("(real Jupiter quote + simulation, never sends)")}
   5. check anytime: ${bold("warden doctor")} · tune it: ${dim("http://localhost:3100/settings")}
+
+  ${bold("going live (optional, deliberate)")}
+  ${dim("Caps are enforced by warden's own code, NOT on-chain. The agent holds a hot key, so the")}
+  ${dim("most it can ever lose is what you send to its address. Send only what you can afford to lose:")}
+  ${dim("USDC for trading + a little SOL (~0.05) for fees. Then set")} ${bold("liveTradingEnabled")} ${dim("to true in")}
+  ${dim("/settings (or WARDEN_LIVE_TRADING=1). It is off by default and warden never turns it on for you.")}
 
   ${dim("guide & docs:")} ${bold("https://TODO-your-domain.example")} ${dim("·")} ${dim("https://TODO-your-domain.example/docs")}
 `);
@@ -611,6 +665,41 @@ function version() {
 
 // ──────────────────────────────────────────────────────────────── doctor ──
 
+/**
+ * Prove the grant's secretKey really derives its wallet, using the worker's own
+ * keypairFromGrant (the same check the live executor makes before signing).
+ * Spawned through tsx — this CLI carries no Solana libraries. The secret never
+ * leaves the child: only "OK" or an error message comes back. Returns "ok",
+ * "skip" (couldn't run tsx) or the error text.
+ */
+function checkGrantKey() {
+  try {
+    const code =
+      "const g=JSON.parse(process.getBuiltinModule('fs').readFileSync(process.env.WARDEN_CHECK_GRANT,'utf8'));" +
+      "import(process.env.WARDEN_CHECK_MODULE).then(m=>{try{m.keypairFromGrant(g);console.log('OK')}catch(e){console.log('ERR '+e.message)}})";
+    const r = toolSpawn(
+      localBin("tsx"),
+      ["--eval", code],
+      {
+        cwd: ROOT,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          WARDEN_CHECK_GRANT: GRANT,
+          WARDEN_CHECK_MODULE: pathToFileURL(path.join(ROOT, "worker", "src", "solana.ts")).href,
+        },
+      },
+      true,
+    );
+    const out = String(r.stdout ?? "");
+    if (/^OK/m.test(out)) return "ok";
+    const m = out.match(/^ERR (.*)$/m);
+    return m ? m[1] : "skip";
+  } catch {
+    return "skip";
+  }
+}
+
 async function doctor() {
   console.log(`\n${bold(`  ${c.arrow} rig check`)}  ${dim("is everything set up correctly?")}\n`);
   ensureHome();
@@ -629,12 +718,12 @@ async function doctor() {
 
   existsSync(SETTINGS) ? ok("settings present") : warn("no settings yet — run: warden onboard");
   const paperOn = s.paperTradingEnabled !== false;
-  const hasSigner = !!(s.bundlerApiKey || s.bundlerUrl || process.env.WARDEN_BUNDLER_API_KEY || process.env.WARDEN_BUNDLER_URL);
-  hasSigner
-    ? ok("bundler key configured — can sign live trades")
+  const live = liveTradingOn(s);
+  live
+    ? warn("live trading is ON — approved swaps are signed with the hot wallet and sent. Loss is bounded only by what the wallet holds.")
     : paperOn
-      ? ok("no bundler key — running in 📜 paper mode (simulated fills at live prices)")
-      : warn("no bundler key and paper trading off — the agent won't trade (get a key: dashboard.pimlico.io)");
+      ? ok("live trading OFF (default) — 📜 paper mode: simulated fills at live prices, nothing signs")
+      : warn("live trading OFF and paper trading off — the agent will quote and check but never fill");
   // The four things that silently mute the bot / idle the brain:
   const hasLlm = !!(
     s.groqApiKey ||
@@ -669,38 +758,68 @@ async function doctor() {
       : ok(`PowerShell script policy ok (${(pol || "unknown").trim()})`);
   }
 
-  const sp1 = spinner("checking BSC (mainnet)");
-  const mainnetBlock = await rpcCall(s.rpcMainnet ?? RPC_MAINNET, "eth_blockNumber");
-  mainnetBlock
-    ? sp1.succeed(`mainnet RPC reachable ${dim(`block ${parseInt(mainnetBlock, 16).toLocaleString()}`)}`)
-    : sp1.fail("mainnet RPC unreachable");
-  const sp2 = spinner("checking BSC testnet");
-  const testnetBlock = await rpcCall(s.rpcTestnet ?? RPC_TESTNET, "eth_blockNumber");
-  testnetBlock
-    ? sp2.succeed(`testnet RPC reachable ${dim(`block ${parseInt(testnetBlock, 16).toLocaleString()}`)}`)
-    : sp2.fail("testnet RPC unreachable");
+  const grant = readJson(GRANT);
+  const grantChain = grant?.chainId === SOLANA_DEVNET ? SOLANA_DEVNET : SOLANA_MAINNET;
+  const rpcMain = rpcFor(s, SOLANA_MAINNET);
+  const rpcLabel = rpcMain === RPC_MAINNET ? "public RPC (rate-limited — a private one is advised)" : "custom RPC";
 
-  if (s.bundlerUrl) {
-    const sp3 = spinner("waking the getaway horse (bundler)");
-    const eps = await rpcCall(s.bundlerUrl, "eth_supportedEntryPoints");
-    Array.isArray(eps) && eps.length
-      ? sp3.succeed(`bundler reachable ${dim(`${eps.length} entrypoint${eps.length > 1 ? "s" : ""}`)}`)
-      : sp3.fail("bundler did not answer eth_supportedEntryPoints — check the URL/key");
+  const sp1 = spinner("checking Solana RPC (mainnet-beta)");
+  const health = await rpcCall(rpcMain, "getHealth");
+  const slot = await rpcCall(rpcMain, "getSlot", [{ commitment: "confirmed" }]);
+  health === "ok" || typeof slot === "number"
+    ? sp1.succeed(`mainnet RPC reachable ${dim(`slot ${typeof slot === "number" ? slot.toLocaleString() : "?"} · ${rpcLabel}`)}`)
+    : sp1.fail("mainnet RPC unreachable — set a working rpcMainnet in /settings or `warden onboard`");
+  if (rpcMain === RPC_MAINNET) warn("using the public Solana RPC — it will throttle 1-minute ticks; get a free Helius/Triton URL");
+  if (grant && grantChain === SOLANA_DEVNET) {
+    const sp1b = spinner("checking Solana RPC (devnet)");
+    const dslot = await rpcCall(rpcFor(s, SOLANA_DEVNET), "getSlot", [{ commitment: "confirmed" }]);
+    typeof dslot === "number" ? sp1b.succeed(`devnet RPC reachable ${dim(`slot ${dslot.toLocaleString()}`)}`) : sp1b.fail("devnet RPC unreachable");
   }
 
-  const grant = readJson(GRANT);
+  const sp2 = spinner("checking Jupiter (quote 0.1 SOL → USDC)");
+  const jupKey = s.jupiterApiKey || process.env.WARDEN_JUPITER_API_KEY;
+  let jq = await getJson(JUP_QUOTE_URL, jupKey ? { "x-api-key": jupKey } : {});
+  if (!jq.ok && (jq.status === 0 || jq.status >= 500)) jq = await getJson(JUP_QUOTE_URL, jupKey ? { "x-api-key": jupKey } : {}); // one retry on a transient 5xx
+  jq.ok && jq.json?.outAmount
+    ? sp2.succeed(`Jupiter quote ok ${dim(`0.1 SOL ≈ ${(Number(jq.json.outAmount) / 1e6).toFixed(2)} USDC${jupKey ? " · API key set" : " · keyless"}`)}`)
+    : sp2.fail(`Jupiter quote failed${jq.status ? ` (HTTP ${jq.status})` : " (unreachable)"} — live swaps can't be priced; paper mode still works on DexScreener`);
+
+  const sp3 = spinner("checking DexScreener prices");
+  const dx = await getJson(DEXSCREENER_URL);
+  Array.isArray(dx.json?.pairs) && dx.json.pairs.length
+    ? sp3.succeed(`DexScreener reachable ${dim(`${dx.json.pairs.length} SOL pairs`)}`)
+    : sp3.fail(`DexScreener unreachable${dx.status ? ` (HTTP ${dx.status})` : ""} — the agent has no price source`);
+
   if (!grant) {
-    warn("no grant — sign one at http://localhost:3100/grant");
+    warn("no grant — create the agent wallet at http://localhost:3100/grant");
   } else {
     const left = grant.expiresAt - Math.floor(Date.now() / 1000);
-    left > 0
-      ? ok(`grant armed for ${grant.smartAccount.slice(0, 10)}… (chain ${grant.chainId}, expires in ${Math.floor(left / 86400)}d ${Math.floor((left % 86400) / 3600)}h)`)
-      : bad("grant EXPIRED — sign a new one at /grant");
+    const addrOk = typeof grant.wallet === "string" && BASE58_ADDRESS.test(grant.wallet);
+    if (!addrOk) {
+      bad("grant wallet is not a valid base58 address — the grant file is corrupt; recreate it at /grant");
+    } else {
+      const keyCheck = checkGrantKey();
+      if (keyCheck === "ok") ok("grant secret key matches its wallet address");
+      else if (keyCheck === "skip") warn("couldn't verify the grant key (tsx unavailable) — run: warden selftest");
+      else bad(`grant key check failed — ${keyCheck}`);
+      left > 0
+        ? ok(`grant armed for ${grant.wallet.slice(0, 8)}… (${grantChain === SOLANA_DEVNET ? "devnet" : "mainnet-beta"}, expires in ${Math.floor(left / 86400)}d ${Math.floor((left % 86400) / 3600)}h)`)
+        : bad("grant EXPIRED — create a new one at /grant");
+      if (grantChain === SOLANA_DEVNET && live) warn("live trading needs a mainnet grant (Jupiter has no devnet market) — this agent stays on paper");
+      const rpc = rpcFor(s, grantChain);
+      const [sol, usdc] = await Promise.all([solBalance(rpc, grant.wallet), usdcBalance(rpc, grant.wallet, grantChain)]);
+      if (sol === null || usdc === null) warn("couldn't read the wallet's balances from the RPC");
+      else {
+        console.log(`  ${dim(`wallet holds ${usdc.toFixed(2)} USDC · ${sol.toFixed(4)} SOL`)}`);
+        if (live && sol < 0.01) warn("live trading is on but the wallet has under 0.01 SOL — it can't pay fees (fund it with ~0.05 SOL)");
+        if (live && usdc === 0) warn("live trading is on but the wallet holds no USDC — nothing to trade with");
+      }
+    }
   }
 
   const hb = readJson(HEARTBEAT);
   if (hb && Math.floor(Date.now() / 1000) - hb.at < 90)
-    ok(`worker alive (heartbeat ${Math.floor(Date.now() / 1000) - hb.at}s ago, block ${hb.block}${hb.mode ? `, mode ${hb.mode}` : ""})`);
+    ok(`worker alive (heartbeat ${Math.floor(Date.now() / 1000) - hb.at}s ago, slot ${hb.block}${hb.mode ? `, mode ${hb.mode}` : ""})`);
   else warn("worker not running (no heartbeat in 90s) — warden start");
 
   existsSync(DB) ? ok("ledger present (~/.warden/warden.db)") : warn("no ledger yet — appears after the worker's first tick");
@@ -757,16 +876,30 @@ async function status() {
   console.log(`\n${bold(`  ${c.arrow} status`)}\n`);
   const hb = readJson(HEARTBEAT);
   const now = Math.floor(Date.now() / 1000);
-  if (hb && now - hb.at < 90) ok(`worker alive — heartbeat ${now - hb.at}s ago at block ${hb.block}`);
+  const set = readJson(SETTINGS) ?? {};
+  const live = liveTradingOn(set);
+  if (hb && now - hb.at < 90) ok(`worker alive — heartbeat ${now - hb.at}s ago at slot ${hb.block}`);
   else warn("worker not running");
+  const mode = hb?.mode ?? (live ? "live" : "paper");
+  console.log(
+    `  mode: ${/live/i.test(mode) || live ? red(bold("LIVE")) + dim(" — real swaps, signed by the hot wallet") : green("paper") + dim(" — simulated fills at live prices, nothing signs")}`,
+  );
+  if (hb?.at) console.log(`  last heartbeat: ${dim(new Date(hb.at * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC")}`);
 
   const grant = readJson(GRANT);
   if (grant) {
     const left = grant.expiresAt - now;
-    console.log(`  agent ${grant.smartAccount} ${dim(`chain ${grant.chainId}`)}`);
+    const chainId = grant.chainId === SOLANA_DEVNET ? SOLANA_DEVNET : SOLANA_MAINNET;
+    console.log(`  wallet ${bold(grant.wallet)} ${dim(chainId === SOLANA_DEVNET ? "devnet" : "mainnet-beta")}`);
+    const rpc = rpcFor(set, chainId);
+    const [sol, usdc] = await Promise.all([solBalance(rpc, grant.wallet), usdcBalance(rpc, grant.wallet, chainId)]);
+    console.log(
+      `  balance: ${usdc === null ? "?" : usdc.toFixed(2)} USDC · ${sol === null ? "?" : sol.toFixed(4)} SOL ${dim(solscanAccount(chainId, grant.wallet))}`,
+    );
     console.log(`  caps: ${grant.caps.perTradeUsdg}/trade · ${grant.caps.dailyUsdg}/day · ${grant.caps.maxOpsPerDay} ops · breaker ${grant.caps.maxDrawdownPct}% · ${left > 0 ? `expires in ${Math.floor(left / 86400)}d` : red("EXPIRED")}`);
+    console.log(dim("  caps are enforced by warden's worker, not on-chain — the wallet balance is the true maximum loss"));
   } else {
-    warn("no grant signed");
+    warn("no grant — create the agent wallet at /grant");
   }
 
   try {
@@ -776,7 +909,7 @@ async function status() {
     const eq = db.prepare("SELECT equity_usdg, datetime(at,'unixepoch') AS at FROM equity ORDER BY at DESC, id DESC LIMIT 1").get();
     const events = db.prepare("SELECT level, message, datetime(created_at,'unixepoch') AS at FROM events ORDER BY created_at DESC, id DESC LIMIT 3").all();
     console.log(`  trades: ${t?.landed ?? 0} landed / ${t?.n ?? 0} attempts`);
-    if (eq) console.log(`  equity: ${Number(eq.equity_usdg).toFixed(2)} USDG ${dim(`(${eq.at} UTC)`)}`);
+    if (eq) console.log(`  equity: ${Number(eq.equity_usdg).toFixed(2)} USDC ${dim(`(${eq.at} UTC)`)}`);
     if (events.length) {
       console.log(dim("  recent:"));
       for (const e of events) console.log(`    ${dim(e.at)} [${e.level}] ${e.message.slice(0, 100)}`);
@@ -792,28 +925,30 @@ async function status() {
 
 const TEMPLATE = (name) => `/**
  * ${name} — your strategy. Hot-reloads on save; crash-isolated; every intent
- * you return is validated, policy-capped, quote-simulated, and finally
- * enforced by the on-chain session key the user signed. You propose; the
- * wall disposes. See README.md and example-dip-buyer.mjs in this folder.
+ * you return is validated, then policy-capped, quoted, inspected and simulated
+ * before anything is signed (and in paper mode, never signed at all). You
+ * propose; the policy disposes. See README.md and example-dip-buyer.mjs in
+ * this folder.
  *
  * No imports needed — ctx injects the registry:
- *   ctx.tokenBySymbol.QQQ · ctx.CASH.USDG · ctx.UNISWAP.swapRouter02
- *   ctx.MORPHO.steakhouseUsdgVault · ctx.STOCK_TOKENS · ctx.usdg(25)
- * Units: USDG = 6dp bigint · stock balances = 18dp bigint · prices = 8dp bigint.
+ *   ctx.tokenBySymbol.SOL · ctx.CASH.USDC · ctx.JUPITER.programId
+ *   ctx.STOCK_TOKENS · ctx.usdg(25) → 25_000_000n
+ * Units: USDC = 6dp bigint · token balances = the token's own decimals ·
+ * prices = 12dp bigint. Mints are case-sensitive base58 — never fold case.
  */
 
 export default {
   name: "${name}",
 
   tick(snap, ctx) {
-    if (!snap.sequencerUp) return [];
+    if (!snap.networkUp) return [];
 
-    // your logic here — e.g. buy 10 USDG of QQQ when you like the setup:
+    // your logic here — e.g. buy 10 USDC of SOL when you like the setup:
     // return [{
     //   kind: "swap",
-    //   target: ctx.UNISWAP.swapRouter02,
-    //   sellToken: ctx.CASH.USDG,
-    //   buyToken: ctx.tokenBySymbol.QQQ,
+    //   target: ctx.JUPITER.programId,
+    //   sellToken: ctx.CASH.USDC,
+    //   buyToken: ctx.tokenBySymbol.SOL,
     //   sellAmountRaw: ctx.usdg(10),
     //   notionalUsdg: ctx.usdg(10),
     // }];
@@ -859,7 +994,7 @@ async function strategyCmd(sub, name) {
 // ────────────────────────────────────────────────────────── selftest/kill ──
 
 function selftest() {
-  console.log(`\n  ${bold(`${c.arrow} one arrow through the whole pipeline`)} ${dim("grant → policy → bundler → chain")}\n`);
+  console.log(`\n  ${bold(`${c.arrow} one arrow through the whole pipeline`)} ${dim("grant → policy → Jupiter quote → inspect → simulate (never sends)")}\n`);
   const child = toolSpawn(localBin("tsx"), [path.join(ROOT, "worker", "src", "index.ts"), "--selftest"], {
     cwd: ROOT,
     stdio: "inherit",
@@ -876,14 +1011,14 @@ async function kill() {
   const answer = (await p.ask(`  ${red("KILL THE AGENT")} — destroy the grant? The worker halts on its next tick. [y/N]: `)).trim().toLowerCase();
   p.close();
   if (answer === "y" || answer === "yes") {
-    // Keep the wallet + its owner key before the grant goes — killing the session
-    // key must never mean losing access to funds still sitting in the account.
+    // Keep the wallet + its secret key before the grant goes — the kill switch
+    // must never mean losing access to funds still sitting in the wallet.
     const archived = archiveCurrentGrant();
     rmSync(GRANT, { force: true });
-    ok("grant destroyed — the worker stands down on the next tick (on-chain expiry is the backstop)");
+    ok("grant destroyed — the worker stands down on the next tick");
     if (archived) {
       console.log(
-        `  ${dim("wallet archived — funds stay reachable:")} ${bold("warden wallets")} ${dim("·")} ${bold("warden recover")}`,
+        `  ${dim("wallet archived — funds stay reachable:")} ${bold("warden wallets")} ${dim("·")} ${bold("warden recover sweep <address>")}`,
       );
     }
   } else {
@@ -894,173 +1029,62 @@ async function kill() {
 // ───────────────────────────────────────────────────────────────── recover ──
 
 /**
- * Spawn recover-cli.ts (needs viem/@zerodev, which this CLI doesn't carry) and
- * relay it. The owner key rides in an env var — never on the command line, never
- * logged — so it can't leak into `ps` or shell history. Human progress streams
- * from the child's stderr; the one machine result line comes back on stdout.
+ * `warden recover` — get your money out of the hot wallet.
+ *
+ * The agent wallet is a plain Solana keypair stored in ~/.warden/grant.json, so
+ * there is no smart-account detour: recovery is either exporting its secret key
+ * (to import into Phantom/Solflare) or sweeping every SPL token + the SOL to an
+ * address you control. Both are done by worker/src/recover-cli.ts, which reads
+ * the grant itself — the secret never passes through this process, an argument
+ * list or an env var. The child asks for its own typed confirmations.
+ *
+ *   warden recover export                  print the agent key (typed confirmation)
+ *   warden recover sweep <address> [--yes] move everything to <address>
  */
-function runRecoverChild(mode, { ownerKey, to, chainId, expect }) {
+function runRecover(args) {
   return new Promise((resolve) => {
-    const env = {
-      ...process.env,
-      WARDEN_RECOVER_OWNER_KEY: ownerKey,
-      WARDEN_RECOVER_EXPECT: expect || "",
-    };
-    const child = toolSpawn(localBin("tsx"), [RECOVER_CLI, mode, to, String(chainId)], { cwd: ROOT, env });
-    let out = "";
-    child.stdout.on("data", (d) => (out += String(d)));
-    child.stderr.on("data", (d) => process.stderr.write(d)); // live progress
-    child.on("exit", (code) => {
-      let result = null;
-      const line = out.split(/\r?\n/).find((l) => l.startsWith("__RESULT__"));
-      if (line) {
-        try {
-          result = JSON.parse(line.slice("__RESULT__".length));
-        } catch {
-          /* leave result null — caller treats as failure */
-        }
-      }
-      resolve({ code: code ?? 1, result });
-    });
+    const child = toolSpawn(localBin("tsx"), [RECOVER_CLI, ...args], { cwd: ROOT, stdio: "inherit" });
+    child.on("exit", (code) => resolve(code ?? 1));
+    child.on("error", () => resolve(1));
   });
 }
 
-/**
- * `warden recover` — sweep a smart account back to a wallet you control.
- *
- * The funded address is an ERC-4337 smart account, not a plain wallet: its owner
- * key derives a DIFFERENT address (what MetaMask shows — empty), so funds can't
- * be reached by importing the key. This rebuilds the account from the owner key
- * and moves everything out in one op. Works even after a kill switch, because it
- * signs with the owner (sudo) key, not the destroyed session key.
- */
-async function recover() {
+async function recover(args) {
+  const [sub, ...more] = args;
   await banner("recover your funds");
   ensureHome();
   warnIfOldNode();
-  console.log(
-    `  ${dim("The address you funded is a smart account, not a MetaMask wallet — its owner key")}\n` +
-      `  ${dim("shows a different, empty address if you import it. This sweeps the real balance out.")}\n`,
-  );
-
-  const grant = readJson(GRANT);
-  const p = makePrompter();
-
-  let ownerKey;
-  let chainId;
-  let expect;
-
-  // Every wallet on this machine whose owner key we hold: the active grant PLUS
-  // every archived one (replaced/killed wallets are kept with their key). A picker
-  // across ALL of them lets you recover a wallet that isn't the currently-armed
-  // one — e.g. an old funded wallet you switched away from.
-  const candidates = [];
-  if (grant && /^0x[0-9a-fA-F]{64}$/.test(grant.demoOwnerPrivateKey ?? "")) {
-    candidates.push({ key: grant.demoOwnerPrivateKey, account: grant.smartAccount, chainId: grant.chainId || 56, active: true });
-  }
-  for (const g of await archivedWallets()) {
-    if (
-      /^0x[0-9a-fA-F]{64}$/.test(g.demoOwnerPrivateKey ?? "") &&
-      !candidates.some((c) => c.account?.toLowerCase() === g.smartAccount.toLowerCase())
-    ) {
-      candidates.push({ key: g.demoOwnerPrivateKey, account: g.smartAccount, chainId: g.chainId || 56, active: false });
-    }
+  if (!existsSync(RECOVER_CLI)) {
+    bad(`${RECOVER_CLI} is missing — this install is incomplete (try: warden update)`);
+    process.exit(1);
   }
 
-  if (candidates.length === 1) {
-    ({ key: ownerKey, account: expect, chainId } = candidates[0]);
-    ok(`recovering ${expect.slice(0, 10)}… on chain ${chainId} ${dim("(owner key read from disk)")}`);
-  } else if (candidates.length > 1) {
-    console.log(`  ${green("✓")} ${candidates.length} wallets on this machine ${dim("(owner key on disk)")}:`);
-    candidates.forEach((c, i) =>
-      console.log(`    ${i + 1}. ${bold(c.account)} ${dim(`· chain ${c.chainId} · ${c.active ? "active" : "archived"}`)}`),
-    );
-    const pick = (await p.ask(`  which to recover? 1-${candidates.length}, or Enter to paste a different key: `)).trim();
-    const idx = Number(pick) - 1;
-    if (pick && Number.isInteger(idx) && candidates[idx]) {
-      ({ key: ownerKey, account: expect, chainId } = candidates[idx]);
-      ok(`using ${expect.slice(0, 10)}… ${dim("(owner key read from disk — never typed)")}`);
-    }
-  }
-
-  if (!ownerKey) {
-    warn(candidates.length ? "paste a different owner key to recover another wallet." : "no stored wallet — paste the owner key you backed up.");
-    console.log(dim("  (input hidden)"));
-    ownerKey = (await p.askSecret("  owner private key (0x…): ")).trim();
-    if (!/^0x[0-9a-fA-F]{64}$/.test(ownerKey)) {
-      p.close();
-      bad("that isn't a 32-byte hex private key (expected 0x + 64 hex chars).");
-      return;
-    }
-    const chainAns = (await p.ask("  chain — [1] mainnet 56 (real funds)  ·  [2] testnet 97  [1]: ")).trim();
-    chainId = chainAns === "2" ? 97 : 56;
-    expect = "";
-  }
-
-  const s = readJson(SETTINGS) ?? {};
-  const hasBundler = !!(
-    s.bundlerApiKey ||
-    s.bundlerUrl ||
-    process.env.WARDEN_BUNDLER_API_KEY ||
-    process.env.WARDEN_BUNDLER_URL
-  );
-  if (!hasBundler) {
-    p.close();
-    bad("recovery needs a bundler key — a smart account can only move funds by sending a UserOp.");
+  if (sub === "export") {
     console.log(
-      `  Add a free Pimlico key at ${bold("dashboard.pimlico.io")}, paste it into ${bold("warden onboard")}\n` +
-        `  (or the dashboard ${dim("/settings")}), then rerun ${bold("warden recover")}.`,
+      `  ${dim("The agent wallet is a plain Solana keypair. Exporting prints its secret key so you can")}\n` +
+        `  ${dim("import it into Phantom/Solflare. Anyone who sees it can take everything in the wallet.")}\n`,
     );
-    return;
+    process.exit(await runRecover(["export"]));
   }
 
-  const to = (await p.ask("  send the funds to which address? (one YOU control — e.g. your MetaMask): ")).trim();
-  if (!/^0x[0-9a-fA-F]{40}$/.test(to)) {
-    p.close();
-    bad("that isn't a valid address (expected 0x + 40 hex chars).");
-    return;
-  }
-
-  console.log(dim("\n  reading what the account holds…\n"));
-  const plan = await runRecoverChild("plan", { ownerKey, to, chainId, expect });
-  if (!plan.result || plan.result.ok !== true) {
-    p.close();
-    bad(`couldn't read the account${plan.result?.error ? ` — ${plan.result.error}` : ""}.`);
-    return;
-  }
-  const balances = plan.result.balances ?? [];
-  if (balances.length === 0) {
-    p.close();
-    warn(`nothing to recover — ${plan.result.smartAccount} holds no USDG or tokens.`);
-    console.log(dim("  If you expected funds here, check you're using the right owner key and chain."));
-    return;
-  }
-
-  const list = balances.map((b) => `${b.amount} ${b.symbol}`).join(", ");
-  console.log();
-  warn(`about to sweep ${bold(list)}`);
-  console.log(`  from ${dim(plan.result.smartAccount)}`);
-  console.log(`  to   ${bold(to)}`);
-  console.log(dim("  real and irreversible. the account keeps its dust ETH — it pays this op's gas.\n"));
-  const confirm = (await p.ask(`  type ${bold("sweep")} to confirm: `)).trim().toLowerCase();
-  p.close();
-  if (confirm !== "sweep") {
-    console.log(dim("  stayed the hand — nothing moved."));
-    return;
-  }
-
-  console.log(dim("\n  signing the recovery op with your owner key…\n"));
-  const done = await runRecoverChild("sweep", { ownerKey, to, chainId, expect });
-  if (done.result?.ok && done.result.txHash) {
-    const base = EXPLORER[chainId] ?? EXPLORER[56];
-    console.log(`\n  ${green("✓")} ${bold("recovered.")} ${list} → ${to}`);
-    console.log(`  proof: ${bold(`${base}/tx/${done.result.txHash}`)}\n`);
-  } else {
-    bad(
-      `recovery didn't complete${done.result?.error ? ` — ${done.result.error}` : ""}. ` +
-        "Your funds are still safe in the account; fix the cause above and rerun warden recover.",
+  if (sub === "sweep") {
+    const dest = more.find((a) => !a.startsWith("-"));
+    if (!dest || !BASE58_ADDRESS.test(dest)) {
+      bad("usage: warden recover sweep <destination-address> [--yes]   (a base58 Solana address you control)");
+      process.exit(1);
+    }
+    const sweepArgs = ["sweep", dest, ...(more.includes("--yes") ? ["--yes"] : [])];
+    console.log(
+      `  ${dim("Moves every SPL token and the SOL out of the agent wallet to")} ${bold(dest)}${dim(".")}\n` +
+        `  ${dim("Real and irreversible — double-check the address. Works even after the kill switch.")}\n`,
     );
+    process.exit(await runRecover(sweepArgs));
   }
+
+  console.log(`  ${bold("warden recover export")}                   ${dim("print the agent key (asks you to type a confirmation)")}`);
+  console.log(`  ${bold("warden recover sweep <address> [--yes]")}  ${dim("move all tokens + SOL to an address you control")}\n`);
+  console.log(dim("  see your wallets and balances first: warden wallets\n"));
+  if (sub) process.exit(1);
 }
 
 // ──────────────────────────────────────────────────────── environment setup ──
@@ -1296,7 +1320,7 @@ switch (cmd) {
     break;
   case "recover":
   case "withdraw":
-    await recover();
+    await recover(rest);
     break;
   case "update":
   case "upgrade":
@@ -1308,25 +1332,25 @@ switch (cmd) {
     version();
     break;
   default:
-    await banner("autonomous trading agents for BSC");
+    await banner("autonomous trading agents for Solana");
     console.log(`${dim("  install: npm install -g warden · your data: ~/.warden")}
 
   ${bold("warden setup")}          check your rig — node, npm, PATH (with fixes)
-  ${bold("warden onboard")}        set it up (keys, strategy, basket)
+  ${bold("warden onboard")}        set it up (RPC, strategy, basket — paper mode first)
   ${bold("warden start")}          open the dashboard (localhost:3100) + start the worker
-  ${bold("warden doctor")}         rig check — node/keys/RPC/bundler/grant/db
-  ${bold("warden status")}         what the agent's up to — heartbeat, grant, trades, equity
+  ${bold("warden doctor")}         rig check — node/RPC/Jupiter/prices/grant/live flag/db
+  ${bold("warden status")}         what the agent's up to — wallet, balances, paper/LIVE, trades, equity
   ${bold("warden strategy new")}   write your own in ~/.warden/strategies
   ${bold("warden strategy list")}  builtins + your strategies
   ${bold("warden selftest")}       run one policy-legal no-op through the whole pipeline
   ${bold("warden service")}        start on login, survive reboots (install/uninstall/status)
   ${bold("warden kill")}           stop everything (kill switch)
   ${bold("warden wallets")}        every wallet on this machine + what it holds
-  ${bold("warden recover")}        sweep your account's funds to a wallet you control
+  ${bold("warden recover")}        export the agent key, or sweep its funds (export | sweep <addr>)
   ${bold("warden update")}         stop, upgrade to latest, no EBUSY
   ${bold("warden version")}        which build is this (-v)
   ${bold("warden welcome")}        replay the intro
 
-  ${c.gold(c.arrow)} ${dim("your keys, your caps · bounded worst case · every trade simulated first")}
+  ${c.gold(c.arrow)} ${dim("your keys · loss bounded by what you fund · every swap simulated first · paper by default")}
 `);
 }

@@ -1,13 +1,17 @@
-import { secp256k1 } from "@noble/curves/secp256k1";
+import { ed25519 } from "@noble/curves/ed25519";
 
 /**
- * Pre-build the secp256k1 wNAF table so the first signature isn't the slow one.
+ * Pre-build the ed25519 base-point table so the first key derivation isn't the
+ * slow one.
  *
  * noble lazily builds a precompute table for the curve's base point on the first
- * scalar multiplication. Measured on desktop V8 that is ~47 ms cold against
- * ~0.6 ms warm; under Hermes, which has no JIT and reaches into C++ for BigInt,
- * expect it to be considerably worse. Whatever the real number turns out to be on
- * device, it should not be paid while a user is watching a button.
+ * scalar multiplication. Under Hermes, which has no JIT and reaches into C++ for
+ * BigInt, that is noticeably slower than on desktop V8. Whatever the real number
+ * turns out to be on device, it should not be paid while a user is watching a
+ * button.
+ *
+ * The input is a fixed public constant, not a real key; only the side effect on
+ * the cached table matters.
  *
  * Deliberately NOT imported from polyfills.ts: that file's import order is already
  * delicate, and putting a heavy module evaluation inside it invites someone to
@@ -20,7 +24,7 @@ import { secp256k1 } from "@noble/curves/secp256k1";
 export function warmCurve(): void {
   setTimeout(() => {
     try {
-      secp256k1.utils.precompute(8);
+      ed25519.getPublicKey(new Uint8Array(32).fill(7));
     } catch {
       /* warm-up is best-effort by design */
     }

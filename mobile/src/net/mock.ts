@@ -16,17 +16,17 @@ import type { EquityPoint, FeedResponse, PositionRow, TradeRecord } from "./type
  * prevent.
  *
  * It also mimics the awkward parts of the real shape on purpose: a stale price, a
- * pool-sourced price next to chainlink ones, a rejected trade with a reject_rule,
+ * DexScreener-only price next to Jupiter-cross-checked ones, a rejected trade with a reject_rule,
  * and a paper fill with no tx_hash. Those are the cases that break naive UI.
  */
 
 const SYMBOLS = [
-  { symbol: "QQQ", price: 512.4, source: "chainlink" },
-  { symbol: "NVDA", price: 178.22, source: "chainlink" },
-  { symbol: "TSLA", price: 341.9, source: "chainlink" },
-  { symbol: "MSFT", price: 498.11, source: "chainlink" },
-  // A memecoin priced off a Uniswap TWAP — a thinner claim, and the UI says so.
-  { symbol: "PIPECAT", price: 0.00042, source: "pool" },
+  { symbol: "SOL", price: 148.4, source: "jupiter" },
+  { symbol: "JUP", price: 0.78, source: "jupiter" },
+  { symbol: "JTO", price: 2.31, source: "jupiter" },
+  { symbol: "WIF", price: 1.12, source: "jupiter" },
+  // A memecoin priced from DexScreener alone — a thinner claim, and the UI says so.
+  { symbol: "BONK", price: 0.0000033, source: "dexscreener" },
 ];
 
 /**
@@ -106,20 +106,21 @@ function maybeTrade(): void {
   const amount = Math.round((20 + rnd() * 180) * 100) / 100;
   trades.unshift({
     kind,
-    sell_token: kind === "swap" ? "USDT" : null,
+    sell_token: kind === "swap" ? "USDC" : null,
     buy_token: kind === "swap" ? sym : null,
     amount_usdg: amount,
     // A rejected trade never reaches the chain, and a paper fill never touches
     // it — both legitimately have no hash, which the UI has to handle.
     tx_hash:
       status === "landed" || status === "reverted"
-        ? `0x${Array.from({ length: 64 }, () => "0123456789abcdef"[Math.floor(rnd() * 16)]).join("")}`
+        ? // A Solana signature: 88 base58 characters.
+          Array.from({ length: 88 }, () => "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[Math.floor(rnd() * 58)]).join("")
         : null,
     status,
     reject_rule: status === "rejected" ? (rnd() > 0.5 ? "per-trade-cap" : "no-exit") : null,
     sim_quote_out: null,
     sim_min_out: null,
-    sim_fee_tier: kind === "swap" ? 3000 : null,
+    sim_fee_tier: null,
     sim_gas: null,
     created_at: new Date().toISOString(),
   });

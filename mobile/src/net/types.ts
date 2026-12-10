@@ -27,9 +27,9 @@ export interface PositionRow {
   price_usd: number;
   price_stale: number;
   /**
-   * 'chainlink' or 'pool'. A pool price is a Uniswap TWAP that cleared the depth
-   * and divergence guards — actionable, but a thinner claim than an external
-   * feed. The UI must say which, never blur them.
+   * 'jupiter' or 'dexscreener'. A DexScreener-only price cleared the liquidity
+   * and freshness guards but was not cross-checked against a Jupiter quote —
+   * actionable, but a thinner claim. The UI must say which, never blur them.
    */
   price_source: string;
   value_usdg: number;

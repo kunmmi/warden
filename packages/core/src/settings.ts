@@ -13,17 +13,13 @@ import { DEFAULT_BASKET_SYMBOLS } from "./tokens";
 
 export interface WardenSettings {
   // ── connections ────────────────────────────────────────────────────────
-  /** The easy path to live trading: a Pimlico API key (secret). The worker
-   * builds the bundler URL for the grant's chain automatically, so it can
-   * never point at the wrong chain. Blank = simulation only. */
-  bundlerApiKey?: string;
-  /** Advanced override: a full 4337 bundler RPC (Alchemy or self-hosted). Takes
-   * precedence over bundlerApiKey. Without either, execution is stubbed. */
-  bundlerUrl?: string;
-  /** Override the public mainnet RPC (rate limits bite at 1-minute ticks). */
+  /** Solana RPC for mainnet-beta. The public endpoint is rate-limited and will
+   * throttle 1-minute ticks — a private RPC (Helius, Triton, QuickNode) is advised. */
   rpcMainnet?: string;
-  /** Override the public testnet RPC. */
-  rpcTestnet?: string;
+  /** Solana RPC for devnet. */
+  rpcDevnet?: string;
+  /** Optional Jupiter API key (portal.jup.ag) for higher limits; keyless works too. */
+  jupiterApiKey?: string;
 
   // ── API keys (secret — masked in every API response) ───────────────────
   /** The free/default brain: a Groq key (console.groq.com) powers chat, the
@@ -49,29 +45,28 @@ export interface WardenSettings {
   /** Model id for the selected provider. Blank = the provider's default. Accepts
    * vendor ids with slashes/case (e.g. meta-llama/Llama-3.3-70B-Instruct-Turbo). */
   llmProviderModel?: string;
-  /** Rialto integrator key — enables the full quote→swap leg. */
-  rialtoApiKey?: string;
-  /** Header name the Rialto API expects the key in (their docs say). */
-  rialtoApiKeyHeader?: string;
-
-  // ── contracts ──────────────────────────────────────────────────────────
-  /** Deployed BreakerRegistry; a tripped breaker halts all intents. */
-  breakerAddress?: string;
 
   // ── paper trading (the full loop with zero funds) ──────────────────────
-  /** When the account can't sign (no bundler key), fill approved intents as
-   * PAPER trades at live oracle prices instead of stubbing execution. The
-   * whole loop — pings, P&L, journal, chat trades — works with no funding. */
+  /** Fill approved intents as PAPER trades at live market prices — the whole loop
+  * (pings, P&L, journal, chat trades) works with zero funds. Paper is the default.
+  * Live needs liveTradingEnabled AND a funded wallet. */
   paperTradingEnabled?: boolean;
-  /** Starting paper cash, USDG. */
+  /** MASTER LIVE SWITCH. OFF by default and never enabled by software: real swaps
+   * are signed and sent only when this is true, the hot wallet is funded and the
+   * cluster is reachable. Flip it yourself, deliberately. */
+  liveTradingEnabled?: boolean;
   paperStartUsdg?: number;
 
   // ── trading ────────────────────────────────────────────────────────────
   /** Builtin ("steady-basket" | "weekend-gap" | "llm-strategist") or the
    * filename of a user-written strategy in strategies/. */
   strategy?: string;
-  /** PancakeSwap v3 is the only execution venue — see D008 in docs/DECISIONS.md. */
-  swapVenue?: "pancakeswap";
+  /** Jupiter is the only execution venue (routes across Raydium, Orca, Meteora…). */
+  swapVenue?: "jupiter";
+  /** Priority fee, micro-lamports per compute unit. 0 = let Jupiter pick. */
+  priorityFeeMicroLamports?: number;
+  /** Refuse a swap whose quoted price impact exceeds this (bps). */
+  maxPriceImpactBps?: number;
   /** Max slippage vs the pre-trade quote, bps. */
   slippageBps?: number;
   /** Performance fee on profit above HWM, bps (accrual-only). */
@@ -94,7 +89,7 @@ export interface WardenSettings {
    * A thin pool can be pushed for pocket change, and that price would feed
    * equity, P&L and the drawdown breaker. */
   minPoolLiquidityUsdg?: number;
-  /** Refuse when spot has run this far from the TWAP (bps) — the signature of a
+  /** Refuse when two independent price sources disagree by more than this (bps) — the signature of a
    * pool being manipulated right now. */
   maxPriceDivergenceBps?: number;
   /** Steady-basket: USDG bought per tick across the basket. */
@@ -108,22 +103,9 @@ export interface WardenSettings {
   llmIntervalMin?: number;
   llmMaxActionUsdg?: number;
 
-  // ── Virtuals Terminal (stream your agent's activity to its Virtuals page) ─
-  /** Virtuals API key (secret). Get it from your agent's page on app.virtuals.io.
-   * Enables streaming the agent's live activity to its Virtuals Terminal. */
-  virtualsApiKey?: string;
-  /**
-   * Bitquery API key (secret). A DISCOVERY source: it can tell the agent a pair
-   * exists, never authorise a trade in it.
-   *
-   * Read-only and off the hot path by construction. Nothing Bitquery returns
-   * may widen a cap, and a token it surfaces still has to clear the same depth,
-   * TWAP and divergence guards as anything else before it can be valued.
-   */
-  bitqueryApiKey?: string;
   /**
    * A hosted-gateway auth token (secret), claimed at the gateway's /claim page
-   * (see packages/core/src/gateway.ts — TODO(BSC): points at merrymen's own
+   * (see packages/core/src/gateway.ts — TODO: points at the original project's own
    * hosted gateway, not a real Warden one yet).
    *
    * STANDALONE ON PURPOSE. The same token opens both the gateway's LLM and its
@@ -132,24 +114,23 @@ export interface WardenSettings {
    * was originally read off the LLM key, which silently made gateway discovery
    * impossible for anyone not also using the gateway's model.
    *
-   * Your OWN bitqueryApiKey always wins over this — your quota, your limits, no
+   * Your OWN keys always win over this — your quota, your limits, no
    * third party in the path.
    */
   gatewayToken?: string;
   /**
-   * Discovery: poll PancakeSwap's own factory contracts (public RPC, no key —
-   * see worker/src/venues/pancake-discovery.ts) for newly launched pairs and
-   * TELL the owner. Defaults ON. It can never trade: a surfaced pair still
-   * needs adding in /settings and a re-signed grant.
+   * Discovery: poll DexScreener for newly listed Solana pairs and TELL the owner.
+   * Defaults ON. It can never trade: a surfaced token still needs adding in
+   * /settings before the agent may touch it.
    */
   discoveryEnabled?: boolean;
-  /** Minutes between discovery polls — kept slow out of courtesy to the public RPC, not a quota limit. */
+  /** Minutes between discovery polls. */
   discoveryIntervalMin?: number;
   /**
    * SCOUT MODE — buying tokens too new or too thin to price.
    *
-   * A freshly launched pool has no TWAP history and almost no depth, which is
-   * exactly the shape a price anyone can push takes. merrymen refuses to VALUE
+   * A freshly launched pool has no price history and almost no depth, which is
+   * exactly the shape a price anyone can push takes. warden refuses to VALUE
    * such a token, and that refusal is load-bearing: equity, P&L and the drawdown
    * breaker all read those numbers.
    *
@@ -167,11 +148,6 @@ export interface WardenSettings {
   scoutBudgetUsdg?: number;
   /** Max USDG into any single unpriceable token. */
   scoutPerTokenUsdg?: number;
-  /** Master switch — OFF by default. When on (and a key is set), landed/rejected
-   * trades and the daily report are PUBLISHED to your agent's Virtuals page.
-   * Outbound + public: nothing streams until you turn this on. */
-  virtualsEnabled?: boolean;
-
   // ── telegram (chat with your merryman) ─────────────────────────────────
   /** Bot token from @BotFather (secret). Enables the Telegram bridge. */
   telegramBotToken?: string;
@@ -229,15 +205,12 @@ export interface WardenSettings {
 
 /** Keys whose values must never be echoed back to a browser. */
 export const SECRET_SETTING_KEYS = [
-  "bundlerApiKey",
+  "jupiterApiKey",
   "groqApiKey",
   "anthropicApiKey",
   "llmApiKey",
-  "rialtoApiKey",
   "telegramBotToken",
   "telegramTranscribeKey",
-  "virtualsApiKey",
-  "bitqueryApiKey",
   "gatewayToken",
 ] as const;
 export type SecretSettingKey = (typeof SECRET_SETTING_KEYS)[number];
@@ -260,9 +233,11 @@ export type PcCapability = (typeof PC_CAPABILITIES)[number];
 export const SETTINGS_DEFAULTS = {
   paperTradingEnabled: true,
   paperStartUsdg: 1000,
-  rialtoApiKeyHeader: "x-api-key",
+  liveTradingEnabled: false,
+  priorityFeeMicroLamports: 0,
+  maxPriceImpactBps: 300,
   strategy: "steady-basket" as const,
-  swapVenue: "pancakeswap" as const,
+  swapVenue: "jupiter" as const,
   slippageBps: 100,
   perfFeeBps: 1000,
   tickSeconds: 60,
@@ -271,9 +246,9 @@ export const SETTINGS_DEFAULTS = {
   // DEFAULT_BASKET_SYMBOLS in tokens.ts.
   basketSymbols: [...DEFAULT_BASKET_SYMBOLS] as string[],
   customTokens: [] as { symbol: string; address: string; decimals: number }[],
-  // $25k of depth and a 5% spot/TWAP band. Deliberately strict: live pools on
-  // this chain run from ~$3k (trivially pushed) to ~$1.2M, so this admits the
-  // deep end and refuses the rest until the owner explicitly loosens it.
+  // $25k of depth and a 5% spread between independent price sources. Strict on
+  // purpose: thin Solana pools can be moved for pocket change, and that price
+  // would feed equity, P&L and the drawdown breaker.
   minPoolLiquidityUsdg: 25_000,
   maxPriceDivergenceBps: 500,
   // Scout mode is OFF and ZERO by default. Buying what you cannot price is a
@@ -309,5 +284,4 @@ export const SETTINGS_DEFAULTS = {
   telegramAgentEnabled: false,
   telegramAgentAutoShell: false,
   telegramAgentMaxSteps: 20,
-  virtualsEnabled: false,
 };

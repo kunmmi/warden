@@ -39,17 +39,19 @@ export default function Terms() {
 
         <div className="callout danger">
           <strong>Trading digital assets carries a high risk of total loss.</strong> Prices are
-          volatile, smart contracts can fail, keys can be lost or stolen, and automated systems can
-          behave in unexpected ways. Never trade with funds you cannot afford to lose. Start on
-          testnet, then start small.
+          volatile, smart contracts and swap routes can fail, keys can be lost or stolen, and automated systems can
+          behave in unexpected ways. Never trade with funds you cannot afford to lose. Start in
+          paper mode, then start small.
         </div>
 
         <h2>3 · You control your own keys and funds</h2>
         <p>
-          warden is self-hosted and non-custodial. It runs on your machine, generates and stores keys
-          locally in your <code className="inline">~/.warden</code> directory, and interacts with
-          BNB Smart Chain directly. We never take custody of your private keys or on-chain funds, and
-          we cannot access, freeze, reverse, or recover them. You are responsible for:
+          warden is self-hosted and non-custodial. It runs on your machine, generates and stores its
+          trading wallet key locally in your <code className="inline">~/.warden</code> directory, and
+          interacts with Solana directly. We never take custody of your private keys or on-chain
+          funds, and we cannot access, freeze, reverse, or recover them. Spending caps are enforced
+          by warden&apos;s own software, not by the blockchain; the most you can lose is what you fund
+          the wallet with. You are responsible for:
         </p>
         <ul>
           <li>Securing the machine warden runs on and backing up your keys.</li>
@@ -59,8 +61,8 @@ export default function Terms() {
 
         <h2>4 · Third-party services</h2>
         <p>
-          warden can connect to third-party services you configure — such as blockchain RPC and
-          bundler providers, your chosen LLM provider, Telegram, and transcription providers. Your
+          warden can connect to third-party services you configure — such as a Solana RPC
+          provider, Jupiter (swap quotes and routes), DexScreener (market data), your chosen LLM provider, Telegram, and transcription providers. Your
           use of those services is governed by their own terms and prices. We are not responsible for
           their availability, conduct, or fees, and API keys you provide are used only to call the
           services you point them at.

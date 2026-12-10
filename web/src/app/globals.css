@@ -1,31 +1,32 @@
 /* ============================================================
-   warden — BNB Smart Chain design system
-   Black + gold, matching the chain itself. Numbers and addresses are
+   warden — Solana design system
+   Violet-black + Solana purple/green. Numbers and addresses are
    ALWAYS mono. Green = gain, red = loss — reserved strictly for P&L,
    never used as brand/UI chrome. Gold = the brand, the chain, every
    button and active/live state. Nothing memes.
    ============================================================ */
 
 :root {
-  /* true near-black, no green tint — BSC's own dark theme */
-  --bg: #0b0e0a;
-  --bg-1: #111411;
-  --bg-2: #161a15;
-  --bg-3: #1e231d;
-  --border: #2c3129;
-  --border-2: #3f453a;
-  --text: #f2f0e9;
-  --text-dim: #a8a596;
-  --text-faint: #726f60;
+  /* graphite-blue near-black */
+  --bg: #0a0d12;
+  --bg-1: #0f131a;
+  --bg-2: #141922;
+  --bg-3: #1b212c;
+  --border: #232a36;
+  --border-2: #323b4a;
+  --text: #eef1f6;
+  --text-dim: #9aa4b5;
+  --text-faint: #6b7587;
   --green: #34d399;       /* P&L gain ONLY — never brand chrome */
   --green-deep: #10b981;
   --green-soft: #6ee7b7;
   --red: #fb7185;         /* P&L loss ONLY — never brand chrome */
   --red-deep: #9f1239;
-  --gold: #f0b90b;        /* BNB Chain gold — the brand, buttons, live/active state */
-  --gold-deep: #d9a441;
-  --gold-soft: #f8d33a;
-  --accent: #f0b90b;      /* alias — brand highlights are gold now, not teal */
+  --gold: #34d3a6;        /* mint — the brand, buttons, live/active state (name kept from the original theme) */
+  --gold-deep: #1fa883;
+  --gold-soft: #6ee7c3;
+  --accent: #34d3a6;      /* alias — brand highlights are gold now, not teal */
+  --violet: #8b6cf0;      /* secondary: chain tag + hairlines only */
   --radius: 14px;
   --radius-sm: 9px;
   --mono: var(--font-jbmono), "JetBrains Mono", "Cascadia Code", Consolas, monospace;
@@ -54,6 +55,7 @@ button { font: inherit; cursor: pointer; }
 .mono { font-family: var(--mono); }
 
 /* ---------- topbar ---------- */
+.topbar::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px; background: linear-gradient(90deg, #8b6cf0, #34d3a6); opacity: .7; }
 .topbar {
   height: 58px;
   display: flex;
@@ -78,15 +80,15 @@ button { font: inherit; cursor: pointer; }
 .chain-pill {
   display: inline-flex; align-items: center; gap: 6px;
   font-family: var(--mono); font-size: 11px;
-  color: var(--gold);
-  border: 1px solid color-mix(in srgb, var(--gold) 35%, transparent);
+  color: var(--violet);
+  border: 1px solid color-mix(in srgb, var(--violet) 35%, transparent);
   border-radius: 999px;
   padding: 2px 10px;
-  background: color-mix(in srgb, var(--gold) 7%, transparent);
+  background: color-mix(in srgb, var(--violet) 7%, transparent);
 }
 .chain-pill .dot {
   width: 6px; height: 6px; border-radius: 50%;
-  background: var(--gold);
+  background: var(--violet);
   animation: pulse 2.4s ease-in-out infinite;
 }
 .topstats {
@@ -96,7 +98,7 @@ button { font: inherit; cursor: pointer; }
 .topstats b { color: var(--text); font-weight: 600; }
 .connect-btn {
   font-family: var(--sans); font-size: 13px;
-  color: #1a1400; background: var(--gold);
+  color: #04130d; background: linear-gradient(135deg, #3fe0b2, #26b58d);
   border: none; border-radius: 999px; padding: 8px 16px; font-weight: 600;
   transition: transform .15s cubic-bezier(0.34,1.56,0.64,1), background .15s;
 }

@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { checkPolicy, type AgentLimits, type AgentState, type TradeIntent } from "./policy";
+import { CASH, JUPITER } from "../../packages/core/src/index";
+import { checkPolicy, type AgentLimits, type AgentState, type ExitContext, type ScoutContext, type TradeIntent } from "./policy";
 
-const ROUTER = "0x1111111111111111111111111111111111111111" as const;
-const VAULT = "0x2222222222222222222222222222222222222222" as const;
-const USDG = "0x3333333333333333333333333333333333333333" as const;
-const AAPL = "0x4444444444444444444444444444444444444444" as const;
-const EVIL = "0x9999999999999999999999999999999999999999" as const;
+// Real, well-formed base58 addresses: policy compares them EXACTLY (case-sensitive).
+const ROUTER = JUPITER.programId;
+const USDC = CASH.USDC;
+const SOL = CASH.WSOL;
+const BONK = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+const EVIL = "Evi1111111111111111111111111111111111111111";
 
 const NOW = 1_800_000_000;
 
 function limits(over: Partial<AgentLimits> = {}): AgentLimits {
   return {
-    perTradeUsdg: 50_000_000n, // 50 USDG
-    dailyUsdg: 500_000_000n, // 500 USDG
-    allowedTargets: [ROUTER, VAULT, USDG],
-    allowedAssets: [USDG, AAPL],
+    perTradeUsdg: 50_000_000n, // 50 USDC
+    dailyUsdg: 500_000_000n, // 500 USDC
+    allowedTargets: [ROUTER, USDC],
+    allowedAssets: [USDC, SOL, BONK],
     maxDrawdownBps: 1_000, // 10%
     expiresAt: NOW + 86_400,
     maxOpsPerDay: 48,
@@ -38,8 +40,8 @@ function swap(over: Partial<Extract<TradeIntent, { kind: "swap" }>> = {}): Trade
   return {
     kind: "swap",
     target: ROUTER,
-    sellToken: USDG,
-    buyToken: AAPL,
+    sellToken: USDC,
+    buyToken: SOL,
     sellAmountRaw: 25_000_000n,
     notionalUsdg: 25_000_000n,
     ...over,
@@ -53,7 +55,6 @@ describe("checkPolicy", () => {
 
   it("rejects after expiry, regardless of everything else", () => {
     const v = checkPolicy(swap(), limits(), state({ nowSec: NOW + 86_401 }));
-    assert.equal(v.ok, false);
     assert.equal(!v.ok && v.rule, "expiry");
   });
 
@@ -62,14 +63,31 @@ describe("checkPolicy", () => {
     assert.equal(!v.ok && v.rule, "target-allowlist");
   });
 
-  it("target allowlist is case-insensitive", () => {
-    const upper = ROUTER.toUpperCase().replace("0X", "0x") as `0x${string}`;
-    assert.deepEqual(checkPolicy(swap({ target: upper }), limits(), state()), { ok: true });
+  it("addresses are CASE-SENSITIVE — a case-folded program id is a different account", () => {
+    // Base58 has no case-insensitive equivalence. Folding case here would let a
+    // lookalike through and reject the real thing.
+    const lowered = ROUTER.toLowerCase();
+    assert.notEqual(lowered, ROUTER);
+    assert.equal(checkPolicy(swap({ target: lowered }), limits(), state()).ok, false);
+    const mint = BONK.toLowerCase();
+    assert.equal(checkPolicy(swap({ buyToken: mint }), limits(), state()).ok, false);
   });
 
   it("rejects a swap involving a non-allowlisted asset", () => {
     const v = checkPolicy(swap({ buyToken: EVIL }), limits(), state());
     assert.equal(!v.ok && v.rule, "asset-allowlist");
+  });
+
+  it("rejects selling a token for itself", () => {
+    const v = checkPolicy(swap({ sellToken: SOL, buyToken: SOL }), limits(), state());
+    assert.equal(!v.ok && v.rule, "same-asset");
+  });
+
+  it("rejects a non-positive swap", () => {
+    const v = checkPolicy(swap({ sellAmountRaw: 0n }), limits(), state());
+    assert.equal(!v.ok && v.rule, "swap-amount");
+    const v2 = checkPolicy(swap({ notionalUsdg: 0n }), limits(), state());
+    assert.equal(!v2.ok && v2.rule, "swap-amount");
   });
 
   it("rejects a trade above the per-trade cap", () => {
@@ -87,59 +105,38 @@ describe("checkPolicy", () => {
   });
 
   it("counts existing spend toward the daily cap, not just this trade", () => {
-    assert.deepEqual(
-      checkPolicy(swap(), limits(), state({ spentTodayUsdg: 475_000_000n })),
-      { ok: true },
-    );
+    assert.deepEqual(checkPolicy(swap(), limits(), state({ spentTodayUsdg: 475_000_000n })), { ok: true });
   });
 
   it("trips the drawdown breaker at the threshold", () => {
     // HWM 1000, equity 900 → exactly 10% drawdown → halt
-    const v = checkPolicy(
-      swap(),
-      limits(),
-      state({ highWaterMarkUsdg: 1_000_000_000n, equityUsdg: 900_000_000n }),
-    );
+    const v = checkPolicy(swap(), limits(), state({ highWaterMarkUsdg: 1_000_000_000n, equityUsdg: 900_000_000n }));
     assert.equal(!v.ok && v.rule, "drawdown-breaker");
   });
 
   it("does not trip the breaker just below the threshold", () => {
-    const v = checkPolicy(
-      swap(),
-      limits(),
-      state({ highWaterMarkUsdg: 1_000_000_000n, equityUsdg: 901_000_000n }),
-    );
+    const v = checkPolicy(swap(), limits(), state({ highWaterMarkUsdg: 1_000_000_000n, equityUsdg: 901_000_000n }));
     assert.deepEqual(v, { ok: true });
   });
 
   it("ignores drawdown before any high-water mark exists", () => {
-    assert.deepEqual(
-      checkPolicy(swap(), limits(), state({ highWaterMarkUsdg: 0n, equityUsdg: 0n })),
-      { ok: true },
-    );
+    assert.deepEqual(checkPolicy(swap(), limits(), state({ highWaterMarkUsdg: 0n, equityUsdg: 0n })), { ok: true });
   });
 
   /**
    * UNKNOWN equity is not LOW equity.
    *
-   * When a held asset can't be valued — a memecoin whose pool got too thin, a
-   * feed that was withdrawn — the tick's equity figure is a partial sum with
-   * that holding simply missing. Judging a drawdown on it reads the gap as a
-   * loss, trips the breaker, and rejects every intent INCLUDING the sell that
-   * would clear the position. The agent locks the owner in at the exact moment
-   * it promised them "you can always get out", and it can never recover on its
-   * own: the high-water mark isn't lowered while the book is incomplete, and the
-   * book stays incomplete while the token is held.
+   * When a held asset can't be valued — a memecoin whose pool got too thin — the
+   * tick's equity figure is a partial sum with that holding simply missing.
+   * Judging a drawdown on it reads the gap as a loss and rejects every intent
+   * INCLUDING the sell that would clear the position.
    */
   describe("drawdown breaker on an unknown book", () => {
     // $8k of the $10k book is an unpriceable memecoin; the visible part is $2k.
     const partial = { highWaterMarkUsdg: 10_000_000_000n, equityUsdg: 2_000_000_000n };
 
     it("does NOT judge a drawdown when the book can't be totalled", () => {
-      assert.deepEqual(
-        checkPolicy(swap(), limits(), state({ ...partial, equityKnown: false })),
-        { ok: true },
-      );
+      assert.deepEqual(checkPolicy(swap(), limits(), state({ ...partial, equityKnown: false })), { ok: true });
     });
 
     it("still trips on the same numbers when the book IS complete", () => {
@@ -154,21 +151,9 @@ describe("checkPolicy", () => {
 
     it("an unknown book does not become a free pass — every other rule still applies", () => {
       const unknown = { ...partial, equityKnown: false };
-      assert.equal(
-        !checkPolicy(swap(), limits(), state({ ...unknown, opsToday: 48 })).ok,
-        true,
-        "ops cap",
-      );
-      assert.equal(
-        !checkPolicy(swap(), limits(), state({ ...unknown, spentTodayUsdg: 490_000_000n })).ok,
-        true,
-        "daily cap",
-      );
-      assert.equal(
-        !checkPolicy(swap(), limits(), state({ ...unknown, nowSec: 9_999_999_999 })).ok,
-        true,
-        "expiry",
-      );
+      assert.equal(!checkPolicy(swap(), limits(), state({ ...unknown, opsToday: 48 })).ok, true, "ops cap");
+      assert.equal(!checkPolicy(swap(), limits(), state({ ...unknown, spentTodayUsdg: 490_000_000n })).ok, true, "daily cap");
+      assert.equal(!checkPolicy(swap(), limits(), state({ ...unknown, nowSec: 9_999_999_999 })).ok, true, "expiry");
     });
   });
 
@@ -176,160 +161,54 @@ describe("checkPolicy", () => {
     const v = checkPolicy(swap(), limits(), state({ opsToday: 48 }));
     assert.equal(!v.ok && v.rule, "ops-cap");
   });
-
-  it("vault deposits are capped at the DAILY limit, mirroring the on-chain policy", () => {
-    // A deposit above the per-trade cap (50) but under the daily cap (500) is
-    // fine — parking idle cash in the vault isn't a market spend, and the
-    // on-chain deposit policy caps at dailyUsdg, not perTradeUsdg. The old
-    // mirror rejected this and stranded funded agents in a rejection loop.
-    assert.deepEqual(
-      checkPolicy({ kind: "vault-deposit", target: VAULT, amountUsdg: 60_000_000n }, limits(), state()),
-      { ok: true },
-    );
-    // But a single deposit over the daily cap is still rejected.
-    const v = checkPolicy(
-      { kind: "vault-deposit", target: VAULT, amountUsdg: 500_000_001n },
-      limits(),
-      state(),
-    );
-    assert.equal(!v.ok && v.rule, "deposit-cap");
-  });
-
-  it("vault withdrawals are exempt from spend caps (funds return to the account)", () => {
-    const v = checkPolicy(
-      { kind: "vault-withdraw", target: VAULT, amountUsdg: 10_000_000_000n },
-      limits(),
-      state({ spentTodayUsdg: 500_000_000n }),
-    );
-    assert.deepEqual(v, { ok: true });
-  });
-
-  it("vault withdrawals still respect expiry and the ops cap", () => {
-    const intent: TradeIntent = { kind: "vault-withdraw", target: VAULT, amountUsdg: 1n };
-    const expired = checkPolicy(intent, limits(), state({ nowSec: NOW + 86_401 }));
-    assert.equal(!expired.ok && expired.rule, "expiry");
-    const throttled = checkPolicy(intent, limits(), state({ opsToday: 48 }));
-    assert.equal(!throttled.ok && throttled.rule, "ops-cap");
-  });
-
-  // ── transfers: money leaving the wall is a spend, not a withdrawal ────────
-  const RECIPIENT = "0x5555555555555555555555555555555555555555" as const;
-  const transfer = (over: Partial<Extract<TradeIntent, { kind: "transfer" }>> = {}): TradeIntent => ({
-    kind: "transfer",
-    target: USDG,
-    recipient: RECIPIENT,
-    amountUsdg: 25_000_000n,
-    ...over,
-  });
-
-  it("approves a legal transfer (free-form recipient, capped amount)", () => {
-    assert.deepEqual(checkPolicy(transfer(), limits(), state()), { ok: true });
-  });
-
-  it("rejects a transfer with a malformed recipient — garbage never reaches calldata", () => {
-    const v = checkPolicy(transfer({ recipient: "robins-other-wallet" as `0x${string}` }), limits(), state());
-    assert.equal(!v.ok && v.rule, "transfer-recipient");
-    const v2 = checkPolicy(transfer({ recipient: "0xdeadbeef" as `0x${string}` }), limits(), state());
-    assert.equal(!v2.ok && v2.rule, "transfer-recipient");
-  });
-
-  it("rejects a zero/negative transfer", () => {
-    const v = checkPolicy(transfer({ amountUsdg: 0n }), limits(), state());
-    assert.equal(!v.ok && v.rule, "transfer-amount");
-  });
-
-  it("transfers obey the per-trade cap", () => {
-    const v = checkPolicy(transfer({ amountUsdg: 50_000_001n }), limits(), state());
-    assert.equal(!v.ok && v.rule, "per-trade-cap");
-  });
-
-  it("transfers count against the daily cap — NOT exempt like vault withdrawals", () => {
-    const v = checkPolicy(transfer(), limits(), state({ spentTodayUsdg: 490_000_000n }));
-    assert.equal(!v.ok && v.rule, "daily-cap");
-  });
-
-  it("transfers still respect expiry and the ops cap", () => {
-    const expired = checkPolicy(transfer(), limits(), state({ nowSec: NOW + 86_401 }));
-    assert.equal(!expired.ok && expired.rule, "expiry");
-    const throttled = checkPolicy(transfer(), limits(), state({ opsToday: 48 }));
-    assert.equal(!throttled.ok && throttled.rule, "ops-cap");
-  });
 });
 
 /**
- * NEVER ENTER A POSITION THE KEY CANNOT EXIT.
+ * NEVER ENTER A POSITION YOU CANNOT EXIT.
  *
- * Buying spends USDG, and approving USDG is one generic permission every grant
- * carries. Selling needs a per-token approve sealed into the signature. So a
- * token with a live pool but no approve permission buys fine and can never be
- * sold — the exit reverts at the wall, with the owner's money inside.
- *
- * This is not hypothetical. On 2026-07-27, eleven registry stocks (AAPL, MSFT,
- * SPY and friends) had live pools while the signed allowlist still read
- * QQQ/NVDA/TSLA, and /settings offered every one of them as a basket option.
+ * A token can buy fine and have no route back — a rugged pool, a frozen mint, a
+ * route that vanished between two quotes. No cap helps once the money is in it.
+ * The caller supplies a LIVE sell-side quote result; policy only ever reads it.
  */
 describe("checkPolicy — the no-exit rule", () => {
-  const CATE = "0x5555555555555555555555555555555555555555" as const;
-  const sellable = (...a: string[]) => limits({ allowedAssets: [USDG, AAPL, CATE], sellableAssets: a });
+  const exit = (buyHasExitRoute: boolean): ExitContext => ({ buyHasExitRoute });
 
-  it("REFUSES a buy the key cannot sell back", () => {
-    const v = checkPolicy(swap({ buyToken: CATE }), sellable(USDG, AAPL), state());
+  it("REFUSES a buy with no sell route back", () => {
+    const v = checkPolicy(swap({ buyToken: BONK }), limits(), state(), undefined, exit(false));
     assert.equal(v.ok, false);
     assert.equal(v.ok === false && v.rule, "no-exit");
   });
 
-  it("allows the buy once the grant covers it", () => {
-    assert.equal(checkPolicy(swap({ buyToken: CATE }), sellable(USDG, AAPL, CATE), state()).ok, true);
+  it("allows the buy when an exit route exists", () => {
+    assert.equal(checkPolicy(swap({ buyToken: BONK }), limits(), state(), undefined, exit(true)).ok, true);
   });
 
-  it("NEVER blocks a sell — an exit must always be attemptable", () => {
-    // CATE is not sellable per the grant, but the agent is holding it and
-    // trying to get out. Refusing here would be the trap, not the guard.
-    const v = checkPolicy(
-      swap({ sellToken: CATE, buyToken: USDG }),
-      sellable(USDG, AAPL),
-      state(),
-    );
-    assert.equal(v.ok, true, "the wall may reject it on-chain, but policy must let it try");
+  it("is inert when no context is passed — backtests and fixtures are unaffected", () => {
+    assert.equal(checkPolicy(swap({ buyToken: BONK }), limits(), state()).ok, true);
   });
 
-  it("matches addresses case-insensitively", () => {
-    const v = checkPolicy(swap({ buyToken: CATE }), sellable(USDG, CATE.toUpperCase()), state());
-    assert.equal(v.ok, true);
-  });
-
-  it("is inert when sellableAssets is absent — backtests and fixtures are unaffected", () => {
-    const noSet = limits({ allowedAssets: [USDG, AAPL, CATE] });
-    assert.equal(noSet.sellableAssets, undefined);
-    assert.equal(checkPolicy(swap({ buyToken: CATE }), noSet, state()).ok, true);
+  it("refuses the buy BEFORE the position exists, and says why", () => {
+    const v = checkPolicy(swap({ buyToken: BONK }), limits(), state(), undefined, exit(false));
+    assert.equal(v.ok === false && v.detail.includes("never closed"), true);
   });
 
   it("still runs the asset allowlist first — an unlisted token fails on that, not this", () => {
-    const v = checkPolicy(swap({ buyToken: EVIL }), sellable(USDG, AAPL, EVIL), state());
+    const v = checkPolicy(swap({ buyToken: EVIL }), limits(), state(), undefined, exit(false));
     assert.equal(v.ok === false && v.rule, "asset-allowlist");
-  });
-
-  it("refuses the buy BEFORE the position exists, not after", () => {
-    // The on-chain policy would only reject the SELL — by which point the money
-    // is already in the asset. Catching it here is the only free moment.
-    const v = checkPolicy(swap({ buyToken: CATE }), sellable(USDG), state());
-    assert.equal(v.ok === false && v.detail.includes("never closed"), true);
   });
 });
 
 /**
  * THE SCOUT CEILING — buying something nobody can price.
  *
- * A token the tick couldn't value has a genuinely unknown worth: its pool is too
- * new or too thin for a TWAP anyone should trust. Carrying it at cost keeps the
- * book honest, but it also means the drawdown breaker CANNOT see it move. The
+ * A token the tick couldn't value has a genuinely unknown worth. Carrying it at
+ * cost keeps the book honest, but the drawdown breaker CANNOT see it move. The
  * budget is therefore the only control on this money, and it has to bite before
  * the position exists.
  */
 describe("checkPolicy — the scout ceiling", () => {
-  const CATE = "0x5555555555555555555555555555555555555555" as const;
-  const base = limits({ allowedAssets: [USDG, AAPL, CATE], sellableAssets: [USDG, AAPL, CATE] });
-  const scout = (over: Partial<import("./policy").ScoutContext> = {}) => ({
+  const base = limits();
+  const scout = (over: Partial<ScoutContext> = {}): ScoutContext => ({
     limits: { enabled: true, budgetUsdg: 100_000_000n, perTokenUsdg: 25_000_000n },
     buyUnpriceable: true,
     existingCostUsdg: 0n,
@@ -338,13 +217,13 @@ describe("checkPolicy — the scout ceiling", () => {
   });
 
   it("allows an unpriceable buy inside the budget", () => {
-    const v = checkPolicy(swap({ buyToken: CATE, notionalUsdg: 10_000_000n }), base, state(), scout());
+    const v = checkPolicy(swap({ buyToken: BONK, notionalUsdg: 10_000_000n }), base, state(), scout());
     assert.equal(v.ok, true);
   });
 
   it("REFUSES an unpriceable buy when scout mode is off", () => {
     const v = checkPolicy(
-      swap({ buyToken: CATE }),
+      swap({ buyToken: BONK }),
       base,
       state(),
       scout({ limits: { enabled: false, budgetUsdg: 100_000_000n, perTokenUsdg: 25_000_000n } }),
@@ -353,28 +232,18 @@ describe("checkPolicy — the scout ceiling", () => {
   });
 
   it("REFUSES past the per-token ceiling, counting what's already sunk in", () => {
-    const v = checkPolicy(
-      swap({ buyToken: CATE, notionalUsdg: 10_000_000n }),
-      base,
-      state(),
-      scout({ existingCostUsdg: 20_000_000n }),
-    );
+    const v = checkPolicy(swap({ buyToken: BONK, notionalUsdg: 10_000_000n }), base, state(), scout({ existingCostUsdg: 20_000_000n }));
     assert.equal(v.ok === false && v.rule, "scout-budget");
   });
 
   it("REFUSES past the total budget", () => {
-    const v = checkPolicy(
-      swap({ buyToken: CATE, notionalUsdg: 10_000_000n }),
-      base,
-      state(),
-      scout({ quarantinedUsdg: 95_000_000n }),
-    );
+    const v = checkPolicy(swap({ buyToken: BONK, notionalUsdg: 10_000_000n }), base, state(), scout({ quarantinedUsdg: 95_000_000n }));
     assert.equal(v.ok === false && v.rule, "scout-budget");
   });
 
   it("does NOT gate a buy of something the tick priced fine", () => {
     const v = checkPolicy(
-      swap({ buyToken: CATE }),
+      swap({ buyToken: BONK }),
       base,
       state(),
       scout({ buyUnpriceable: false, limits: { enabled: false, budgetUsdg: 0n, perTokenUsdg: 0n } }),
@@ -383,165 +252,89 @@ describe("checkPolicy — the scout ceiling", () => {
   });
 
   it("NEVER blocks the SELL of an unpriceable position — the exit stays open", () => {
-    // Holding CATE, can't price it, scout mode off and budget exhausted. Getting
-    // out must still be allowed: the rule only ever inspects buyToken.
     const v = checkPolicy(
-      swap({ sellToken: CATE, buyToken: USDG }),
+      swap({ sellToken: BONK, buyToken: USDC }),
       base,
       state(),
-      scout({
-        buyUnpriceable: false,
-        quarantinedUsdg: 100_000_000n,
-        limits: { enabled: false, budgetUsdg: 0n, perTokenUsdg: 0n },
-      }),
+      scout({ buyUnpriceable: false, quarantinedUsdg: 100_000_000n, limits: { enabled: false, budgetUsdg: 0n, perTokenUsdg: 0n } }),
     );
     assert.equal(v.ok, true);
   });
 
-  it("leaves vault moves and transfers alone", () => {
-    const dep: TradeIntent = { kind: "vault-deposit", target: VAULT, amountUsdg: 25_000_000n };
-    assert.equal(checkPolicy(dep, base, state(), scout()).ok, true);
-  });
-
   it("runs AFTER the no-exit rule — an unsellable token fails on that first", () => {
-    const noSell = limits({ allowedAssets: [USDG, AAPL, CATE], sellableAssets: [USDG, AAPL] });
-    const v = checkPolicy(swap({ buyToken: CATE }), noSell, state(), scout());
+    const v = checkPolicy(swap({ buyToken: BONK }), base, state(), scout(), { buyHasExitRoute: false });
     assert.equal(v.ok === false && v.rule, "no-exit", "the more fundamental refusal wins");
   });
 
   it("is inert when no context is passed — backtests and fixtures are unaffected", () => {
-    assert.equal(checkPolicy(swap({ buyToken: CATE }), base, state()).ok, true);
+    assert.equal(checkPolicy(swap({ buyToken: BONK }), base, state()).ok, true);
   });
 });
 
-describe("checkPolicy — equity orders (the broker rail)", () => {
-  // On this rail these caps are the ONLY wall: no account contract re-checks
-  // behind them (DESIGN.md §5). Every rule here is load-bearing, not a mirror.
-  const eq = (over: Partial<Extract<TradeIntent, { kind: "equity-order" }>> = {}): TradeIntent => ({
-    kind: "equity-order",
-    ticker: "AAPL",
-    side: "buy",
-    notionalUsdg: 25_000_000n, // 25 USD
+describe("checkPolicy — transfers and the withdrawal allowlist", () => {
+  const DEST = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+  const OTHER = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+  const xfer = (over: Partial<Extract<TradeIntent, { kind: "transfer" }>> = {}): TradeIntent => ({
+    kind: "transfer",
+    target: USDC,
+    recipient: DEST,
+    amountUsdg: 25_000_000n,
     ...over,
   });
-  const eqLimits = (over: Partial<AgentLimits> = {}) => limits({ allowedTickers: ["AAPL", "NVDA"], ...over });
+  const withDest = () => limits({ withdrawalAddresses: [DEST] });
 
-  it("approves a legal order — with NO contract target to allowlist", () => {
-    // The variant has no target field, so the target-allowlist rule must not
-    // fire. An empty allowedTargets proves it is genuinely skipped.
-    assert.deepEqual(checkPolicy(eq(), eqLimits({ allowedTargets: [] }), state()), { ok: true });
+  it("approves a transfer to a registered address", () => {
+    assert.deepEqual(checkPolicy(xfer(), withDest(), state()), { ok: true });
   });
 
-  it("rejects a ticker outside the allowlist — the broker rail's asset wall", () => {
-    const v = checkPolicy(eq({ ticker: "GME" }), eqLimits(), state());
-    assert.equal(!v.ok && v.rule, "ticker-allowlist");
-  });
-
-  it("matches tickers case-insensitively — 'aapl' is AAPL, not a bypass", () => {
-    assert.equal(checkPolicy(eq({ ticker: "aapl" }), eqLimits(), state()).ok, true);
-  });
-
-  it("skips the ticker allowlist only when undefined (fixtures), like sellableAssets", () => {
-    assert.equal(checkPolicy(eq({ ticker: "ANYTHING" }), limits(), state()).ok, true);
-  });
-
-  it("rejects a non-positive notional", () => {
-    const v = checkPolicy(eq({ notionalUsdg: 0n }), eqLimits(), state());
-    assert.equal(!v.ok && v.rule, "order-amount");
-  });
-
-  it("caps a single order at the per-trade limit", () => {
-    const v = checkPolicy(eq({ notionalUsdg: 50_000_001n }), eqLimits(), state());
-    assert.equal(!v.ok && v.rule, "per-trade-cap");
-  });
-
-  it("counts SELLS against the caps too — a sell is still an op and still exposure", () => {
-    const v = checkPolicy(eq({ side: "sell", notionalUsdg: 50_000_001n }), eqLimits(), state());
-    assert.equal(!v.ok && v.rule, "per-trade-cap");
-  });
-
-  it("enforces the rolling daily cap", () => {
-    const v = checkPolicy(eq(), eqLimits(), state({ spentTodayUsdg: 490_000_000n }));
-    assert.equal(!v.ok && v.rule, "daily-cap");
-  });
-
-  it("enforces the ops cap and the expiry like every other rail", () => {
-    const ops = checkPolicy(eq(), eqLimits(), state({ opsToday: 48 }));
-    assert.equal(!ops.ok && ops.rule, "ops-cap");
-    const exp = checkPolicy(eq(), eqLimits(), state({ nowSec: NOW + 86_401 }));
-    assert.equal(!exp.ok && exp.rule, "expiry");
-  });
-
-  it("the drawdown breaker fires on equity orders", () => {
-    const v = checkPolicy(
-      eq(),
-      eqLimits(),
-      state({ highWaterMarkUsdg: 1_000_000_000n, equityUsdg: 890_000_000n }),
-    );
-    assert.equal(!v.ok && v.rule, "drawdown-breaker");
-  });
-
-  it("STAGE (b): reviewed terms above the cap are rejected even when the estimate passed", () => {
-    // The two-stage shape from DESIGN.md §5: stage (a) judges the proposed
-    // notional; review() then returns priced terms (fees, slippage), and the
-    // SAME checkPolicy judges those. This pins that a review-inflated notional
-    // is caught — the property the live executor's safety rests on.
-    const proposed = eq({ notionalUsdg: 49_000_000n });
-    assert.equal(checkPolicy(proposed, eqLimits(), state()).ok, true);
-    const reviewed = { ...proposed, notionalUsdg: 51_000_000n } as TradeIntent; // fees pushed it over
-    const v = checkPolicy(reviewed, eqLimits(), state());
-    assert.equal(!v.ok && v.rule, "per-trade-cap");
-  });
-});
-
-describe("checkPolicy — the withdrawal allowlist mirrors the on-chain pin", () => {
-  const xfer = (recipient = "0x9999999999999999999999999999999999999999"): TradeIntent => ({
-    kind: "transfer",
-    target: USDG,
-    recipient: recipient as `0x${string}`,
-    amountUsdg: 10_000_000n,
-  });
-  // Hex letters on purpose: a checksummed (EIP-55) address differs from its
-  // lowercase form only in the BODY — the "0x" prefix stays lowercase, which is
-  // why comparing whole strings case-blind is the right test, not toUpperCase().
-  const A = "0xabcdef1111111111111111111111111111111111";
-
-  it("an EMPTY list means the wall has no transfer permission at all", () => {
+  it("an EMPTY list means no transfer permission at all", () => {
     const v = checkPolicy(xfer(), limits({ withdrawalAddresses: [] }), state());
     assert.equal(!v.ok && v.rule, "transfer-not-permitted");
-    // The message has to say what to do — an owner with stuck funds needs the
-    // owner-key path, not a policy code.
     assert.match(!v.ok ? v.detail : "", /recover/);
   });
 
+  it("an ABSENT list is treated as empty — no legacy free-form permission exists on Solana", () => {
+    const v = checkPolicy(xfer(), limits(), state());
+    assert.equal(!v.ok && v.rule, "transfer-not-permitted");
+  });
+
   it("rejects a recipient that is not on the list", () => {
-    const v = checkPolicy(xfer(), limits({ withdrawalAddresses: [A] }), state());
+    const v = checkPolicy(xfer({ recipient: OTHER }), withDest(), state());
     assert.equal(!v.ok && v.rule, "transfer-recipient-allowlist");
   });
 
-  it("allows a registered recipient, case-insensitively", () => {
-    assert.equal(checkPolicy(xfer(A), limits({ withdrawalAddresses: [A] }), state()).ok, true);
-    const checksummed = `0x${A.slice(2).toUpperCase()}`;
-    assert.equal(
-      checkPolicy(xfer(checksummed), limits({ withdrawalAddresses: [A] }), state()).ok,
-      true,
-      "an address is an address whatever its casing",
-    );
+  it("matching is exact: a case-folded copy of a registered address is a different address", () => {
+    const v = checkPolicy(xfer({ recipient: DEST.toLowerCase() }), withDest(), state());
+    assert.equal(v.ok, false);
   });
 
-  it("UNDEFINED means a pre-allowlist grant, and must NOT be treated as empty", () => {
-    // Such a grant genuinely carries the old free-form permission. A mirror
-    // stricter than the chain rejects trades the wall would have allowed —
-    // the one thing this file's contract forbids.
-    assert.equal(checkPolicy(xfer(), limits(), state()).ok, true);
+  it("rejects a malformed recipient — garbage never reaches a transaction", () => {
+    for (const bad of ["robins-other-wallet", "0xdeadbeef", "0x5555555555555555555555555555555555555555", ""]) {
+      const v = checkPolicy(xfer({ recipient: bad }), withDest(), state());
+      assert.equal(!v.ok && v.rule, "transfer-recipient", bad);
+    }
   });
 
-  it("the amount cap still applies on top of the destination pin", () => {
-    const v = checkPolicy(
-      { ...xfer(A), amountUsdg: 50_000_001n } as TradeIntent,
-      limits({ withdrawalAddresses: [A] }),
-      state(),
-    );
-    assert.equal(!v.ok && v.rule, "per-trade-cap");
+  it("rejects a zero transfer", () => {
+    const v = checkPolicy(xfer({ amountUsdg: 0n }), withDest(), state());
+    assert.equal(!v.ok && v.rule, "transfer-amount");
+  });
+
+  it("transfers obey the per-trade cap and count against the daily cap", () => {
+    assert.equal(!checkPolicy(xfer({ amountUsdg: 50_000_001n }), withDest(), state()).ok, true);
+    const daily = checkPolicy(xfer(), withDest(), state({ spentTodayUsdg: 490_000_000n }));
+    assert.equal(!daily.ok && daily.rule, "daily-cap");
+  });
+
+  it("transfers still respect expiry and the ops cap", () => {
+    const expired = checkPolicy(xfer(), withDest(), state({ nowSec: NOW + 86_401 }));
+    assert.equal(!expired.ok && expired.rule, "expiry");
+    const throttled = checkPolicy(xfer(), withDest(), state({ opsToday: 48 }));
+    assert.equal(!throttled.ok && throttled.rule, "ops-cap");
+  });
+
+  it("the transfer target must still be allowlisted", () => {
+    const v = checkPolicy(xfer({ target: EVIL }), withDest(), state());
+    assert.equal(!v.ok && v.rule, "target-allowlist");
   });
 });

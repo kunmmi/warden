@@ -117,7 +117,8 @@ export function shellTouchesSecrets(cmd: string): boolean {
 
 /** Key/credential shapes to redact even when we don't know the exact value. */
 const SECRET_SHAPES: RegExp[] = [
-  /0x[0-9a-fA-F]{64}/g, // 32-byte private keys
+  /0x[0-9a-fA-F]{64}/g, // 32-byte hex private keys
+  /[1-9A-HJ-NP-Za-km-z]{80,90}/g, // 64-byte Solana secret keys, base58
   // provider/API key prefixes. Most use a separator (sk-, gsk_, ghp_…); Google's
   // AIza keys are AIzaSy… with NO separator, so it gets its own branch (else dead).
   /\b(?:(?:sk|gsk|xai|pk|rk|npm|ghp|glpat)[-_]|AIza)[A-Za-z0-9_-]{16,}/g,

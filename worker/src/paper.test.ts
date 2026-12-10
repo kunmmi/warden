@@ -3,12 +3,12 @@ import { describe, it } from "node:test";
 import { applyPaperIntent, paperEquityUsdg, type PaperBook, type PaperPosition } from "./paper";
 import type { TradeIntent } from "./policy";
 
-const USDG = "0x0000000000000000000000000000000000000001" as `0x${string}`;
-const QQQ = "0x0000000000000000000000000000000000000002" as `0x${string}`;
-const ROUTER = "0x0000000000000000000000000000000000000003" as `0x${string}`;
+const USDG = "0x0000000000000000000000000000000000000001" as string;
+const QQQ = "0x0000000000000000000000000000000000000002" as string;
+const ROUTER = "0x0000000000000000000000000000000000000003" as string;
 
-const priceUsdOf = (t: `0x${string}`) => (t === QQQ ? { priceUsd: 500, stale: false } : null);
-const symbolOf = (t: `0x${string}`) => (t === QQQ ? "QQQ" : null);
+const priceUsdOf = (t: string) => (t === QQQ ? { priceUsd: 500, stale: false } : null);
+const symbolOf = (t: string) => (t === QQQ ? "QQQ" : null);
 const OPTS = { priceUsdOf, symbolOf, usdgAddress: USDG, slippageBps: 100, notionalUsdg: 100 };
 
 const buy = (n: number): TradeIntent => ({
@@ -50,13 +50,14 @@ describe("paper fills — the loop with zero funds", () => {
     assert.match(r.reason!, /cash short/);
   });
 
-  it("vault round-trip conserves the book", () => {
-    const dep: TradeIntent = { kind: "vault-deposit", target: ROUTER, amountUsdg: 0n };
-    const wd: TradeIntent = { kind: "vault-withdraw", target: ROUTER, amountUsdg: 0n };
-    const a = applyPaperIntent(dep, book(), [], { ...OPTS, notionalUsdg: 300 });
-    assert.deepEqual([a.book.cashUsdg, a.book.vaultUsdg], [700, 300]);
-    const b = applyPaperIntent(wd, a.book, [], { ...OPTS, notionalUsdg: 300 });
-    assert.deepEqual([b.book.cashUsdg, b.book.vaultUsdg], [1000, 0]);
+  it("a transfer debits cash and refuses to overdraw", () => {
+    const xfer: TradeIntent = { kind: "transfer", target: ROUTER, recipient: ROUTER, amountUsdg: 0n };
+    const ok = applyPaperIntent(xfer, book(), [], { ...OPTS, notionalUsdg: 300 });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.book.cashUsdg, 700);
+    const over = applyPaperIntent(xfer, book(), [], { ...OPTS, notionalUsdg: 5000 });
+    assert.equal(over.ok, false);
+    assert.match(over.reason!, /cash short/);
   });
 
   it("marks equity to market at live prices", () => {
@@ -75,7 +76,7 @@ describe("paper fills — the loop with zero funds", () => {
  * would retire an agent over an event that cost nobody a cent.
  */
 describe("paper fills — ERC-8056 splits", () => {
-  const px = (p: number) => (t: `0x${string}`) => (t === QQQ ? { priceUsd: p, stale: false } : null);
+  const px = (p: number) => (t: string) => (t === QQQ ? { priceUsd: p, stale: false } : null);
   const mul = (m: number | null) => () => m;
 
   it("a 2-for-1 split leaves paper equity unchanged", () => {

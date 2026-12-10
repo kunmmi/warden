@@ -1,45 +1,41 @@
 /**
  * warden worker — the 24/7 loop.
  *
- * tick: refresh settings → sync grant → snapshot → strategy intents → policy
- * check → simulate → execute via session key → record
+ * tick: refresh settings → sync grant → read market → strategy intents → policy
+ * check → (paper fill | quote → inspect → simulate → sign → send) → record
  *
  * TWO files are re-read every tick, so the web UI drives the worker with no
  * restarts:
- *   .data/grant.json     — sign a grant and the worker arms next tick; kill
- *                          switch deletes it and trading halts next tick
- *   .data/settings.json  — API keys, bundler URL, strategy and every trading
- *                          knob (see /settings in the web app). Connection
- *                          changes re-arm the executor; strategy changes
- *                          rebuild the strategy in place. Env vars remain the
- *                          fallback; precedence is file > env > default.
+ *   ~/.warden/grant.json     — create an agent wallet and the worker arms next
+ *                              tick; the kill switch deletes it and trading
+ *                              halts next tick
+ *   ~/.warden/settings.json  — RPC, API keys, strategy and every trading knob
+ *                              (see /settings in the web app). Connection
+ *                              changes re-arm the executor; strategy changes
+ *                              rebuild the strategy in place. Env vars remain
+ *                              the fallback; precedence is file > env > default.
  *
- * Persistence: SQLite at .data/warden.db (node:sqlite) — no service, no keys.
+ * Persistence: SQLite at ~/.warden/warden.db (node:sqlite) — no service, no keys.
  *
- * `--selftest` sends one policy-legal no-op UserOp (approve 0.000001 USDG)
- * through the FULL pipeline to prove grant → policy → bundler → on-chain
- * policy enforcement, end to end.
+ * LIVE TRADING is opt-in twice over: settings.liveTradingEnabled must be true
+ * AND the hot wallet must exist. Otherwise every approved intent is a paper fill.
+ *
+ * `--selftest` runs the full live pipeline up to the last step: a real Jupiter
+ * quote, the transaction inspection, and an on-chain simulation — and then
+ * STOPS. It never sends, so it is safe to run with an unfunded wallet.
  */
 
-import { rmSync, writeFileSync } from "node:fs";
-import {
-  createPublicClient,
-  encodeFunctionData,
-  erc20Abi,
-  formatUnits,
-  http,
-  parseAbi,
-  type PublicClient,
-} from "viem";
+import { writeFileSync } from "node:fs";
+import type { Connection } from "@solana/web3.js";
 import {
   CASH,
-  MORPHO,
-  PANCAKESWAP,
+  CASH_DECIMALS,
+  JUPITER,
   STOCK_TOKENS,
-  USDT_DECIMALS,
+  SOLANA_MAINNET,
+  PRICE_DECIMALS,
   chainForId,
-  pimlicoBundlerUrl,
-  bscTestnet,
+  priceToNumber,
   sellableAssets,
   tokenCoverage,
   uncoveredBasketSymbols,
@@ -47,45 +43,36 @@ import {
   type StockToken,
   type StoredGrant,
 } from "../../packages/core/src/index";
-// Real execution (added 2026-08-06, D008 in docs/DECISIONS.md): the swap
-// branch below calls PancakeSwap v3's bestRoute/buildTradeCalls, matching
-// what packages/core/src/wall.ts now actually authorises on-chain — approve
-// + exactInputSingle/exactInput against PancakeSwap's SwapRouter, no
-// Permit2/v4 hop. ./venues/uniswap's equivalents remain in the tree (still
-// tested) but are no longer wired into the tick loop — the wall doesn't
-// authorise anything they'd build calldata against.
-import { bestRoute, buildTradeCalls, minOutWithSlippage } from "./venues/pancakeswap-v3";
-import { createAgentExecutor, type AgentExecutor } from "./executor";
-import { createPaperOrderExecutor, type OrderExecutor } from "./executor-order";
+import { NoRouteError, createAgentExecutor, type AgentExecutor } from "./executor";
 import { accrueAboveHwm } from "./fees";
-import { loadGrantFile } from "./grant";
+import { archiveGrant, loadGrantFile } from "./grant";
 import { ensureHome, homePaths } from "./home";
 import { resolveLlm } from "./llm";
 import { applyPaperIntent, type PaperPosition } from "./paper";
-import { checkPolicy, type AgentLimits, type AgentState, type ScoutContext, type TradeIntent } from "./policy";
 import {
-  bundlerChainMismatch,
-  connectionKey,
-  resolveConfig,
-  strategyKey,
-  type ResolvedConfig,
-} from "./settings";
+  checkPolicy,
+  type AgentLimits,
+  type AgentState,
+  type ExitContext,
+  type ScoutContext,
+  type TradeIntent,
+} from "./policy";
+import { connectionKey, resolveConfig, strategyKey, type ResolvedConfig } from "./settings";
 import { BUILTIN_STRATEGIES, buildStrategy, watchTokensFor } from "./strategies/registry";
 import { TRENCHER_DEFAULTS, type Candidate, type OpenPosition } from "./strategies/trencher";
-import { createPoolPriceReader } from "./venues/pool-prices";
 import { customStrategiesDir, resolveStrategyFile } from "./strategies/custom";
 import type { Holding, Snapshot, Strategy } from "./strategies/types";
 import { isPaused, startTelegram } from "./telegram/service";
 import { startNotifier } from "./telegram/notifier";
-import { startVirtualsStreamer } from "./virtuals-streamer";
 import { createStateRef, ensureLinkCode } from "./telegram/state";
 import { readPositionRaw } from "./telegram/reads";
 import { ensureSoul, getName } from "./soul";
-import { positionValueUsdg, readMultipliers, readPositions, type Position } from "./positions";
+import { positionValueUsdg, readPositions, type Position } from "./positions";
 import { quarantineOf } from "./quarantine";
-import { describeDiscovery, discoverPools } from "./discovery";
-import { createDiscoveryClient } from "./venues/pancake-discovery";
-import { mainnetClient, readAccountBalances, readMarketSafety, setMainnetRpc } from "./snapshot";
+import { describeDiscovery, discoverTokens } from "./discovery";
+import { keypairFromGrant, makeConnection, readAccountBalances, rpcUrlFor, type AccountBalances } from "./solana";
+import { getQuote, hasExitRoute } from "./venues/jupiter";
+import { readMarketPrices } from "./venues/prices";
 import { applyFill } from "./basis";
 import {
   addDecision,
@@ -120,78 +107,39 @@ import {
   type TradeRow,
 } from "./store";
 
-const BREAKER_ABI = parseAbi(["function isTripped(address account) view returns (bool)"]);
-const VAULT_ABI = parseAbi([
-  "function deposit(uint256 assets, address receiver) returns (uint256)",
-  "function withdraw(uint256 assets, address receiver, address owner) returns (uint256)",
-]);
+// Cash is USDC (6dp), so "USDG" — the unit every cap, balance and P&L figure is
+// kept in — is exactly USDC's raw unit. Scale through cents so a float like
+// 0.07 * 1e6 can't leak binary-fraction noise into a bigint.
+const usdg = (v: number) => BigInt(Math.round(v * 100)) * 10n ** BigInt(CASH_DECIMALS - 2);
+/** Exact bigint → decimal string at `decimals`, with no float in the path. */
+function formatUnits(v: bigint, decimals: number): string {
+  const neg = v < 0n;
+  const abs = neg ? -v : v;
+  const base = 10n ** BigInt(decimals);
+  const whole = abs / base;
+  const frac = (abs % base).toString().padStart(decimals, "0").replace(/0+$/, "");
+  return `${neg ? "-" : ""}${whole}${frac ? "." + frac : ""}`;
+}
+const usdgNum = (v: bigint) => Number(formatUnits(v, CASH_DECIMALS));
+const fmt = (v: bigint) => formatUnits(v, CASH_DECIMALS);
 
-// v * 10**USDT_DECIMALS overflows Number's safe-integer range once USDT_DECIMALS
-// is 18 (BSC) rather than 6 (the original USDG) — 25_000 * 1e18 = 2.5e22, far
-// past Number.MAX_SAFE_INTEGER (~9e15), so Math.round silently loses precision
-// (a $25,000 floor was observed reading back as $24,999,999,999,999.996-ish
-// after formatUnits). Scale through cents (safe in float space for any
-// realistic USD figure) and do the big power-of-ten multiply in BigInt space,
-// which is exact.
-const usdg = (v: number) => BigInt(Math.round(v * 100)) * 10n ** BigInt(USDT_DECIMALS - 2);
-const usdgNum = (v: bigint) => Number(formatUnits(v, USDT_DECIMALS));
-const fmt = (v: bigint) => formatUnits(v, USDT_DECIMALS);
-/**
- * PriceGuard.minLiquidityUsdg (pool-price.ts) is a FIXED 6dp USD figure by
- * design — see cashRawToUsdg's docstring — independent of CASH's actual
- * decimals (18 for BSC's USDT). Using usdg() here would scale a $25,000 floor
- * to 18dp instead of the 6dp the guard/readRoutedPrice math actually expects,
- * which is exactly backwards from the usdg() overflow bug above: that one was
- * "not enough decimals," this one is "too many." 25_000 * 1e6 stays well
- * within float-safe range, so no BigInt-through-cents dance is needed here.
- */
-const usdg6Fixed = (v: number) => BigInt(Math.round(v * 1e6));
-
-// PancakeSwap's SwapRouter is the only venue the wall authorises (D008 in
-// docs/DECISIONS.md) — this feeds TradeIntent.target for both chat trades
-// and strategy-built intents, which limitsFromGrant below checks against an
-// allowlist that now contains only this address, so a stale value here would
-// make every trade fail the off-chain policy check before it reached
-// execution. cfg.swapVenue is currently single-choice ("pancakeswap"); the
-// function keeps its (cfg) signature for that reason rather than inlining
-// the constant, so a second venue can be added here later without touching
-// every call site.
-function swapRouterFor(cfg: ResolvedConfig): `0x${string}` {
-  void cfg;
-  return PANCAKESWAP.swapRouter as `0x${string}`;
+/** The one program the policy wall lets a swap target — Jupiter. */
+function swapProgramFor(cfg: ResolvedConfig): string {
+  void cfg; // single venue today; the parameter keeps call sites stable for a second one
+  return JUPITER.programId;
 }
 
 function limitsFromGrant(grant: StoredGrant, watchTokens: readonly StockToken[]): AgentLimits {
   return {
     perTradeUsdg: usdg(grant.caps.perTradeUsdg),
     dailyUsdg: usdg(grant.caps.dailyUsdg),
-    // MIRRORS packages/core/src/wall.ts's allowedSpenders() exactly (D008) —
-    // PancakeSwap's SwapRouter is the wall's only approved spender now.
-    // Rialto/Uniswap-v4/Morpho/Permit2/UniversalRouter are no longer
-    // authorised on-chain, so listing them here would let this off-chain
-    // check pass a trade the on-chain wall would refuse — the "mirror lies in
-    // the permissive direction" failure this comment used to warn about for
-    // the v4-conditional case specifically now applies to the whole old set.
-    allowedTargets: [PANCAKESWAP.swapRouter as `0x${string}`, CASH.USDT as `0x${string}`],
-    allowedAssets: [CASH.USDT as `0x${string}`, ...watchTokens.map((t) => t.address)],
-    // What this SIGNATURE can sell, which is not the same as what the owner
-    // pointed the agent at — see the no-exit rule in policy.ts.
-    sellableAssets: [...sellableAssets(grant)],
+    // Jupiter for swaps; the USDC mint is the `target` a transfer carries.
+    allowedTargets: [JUPITER.programId, CASH.USDC],
+    allowedAssets: [CASH.USDC, ...watchTokens.map((t) => t.address)],
+    withdrawalAddresses: grant.withdrawalAddresses ?? [],
     maxDrawdownBps: grant.caps.maxDrawdownPct * 100,
     expiresAt: grant.expiresAt,
     maxOpsPerDay: grant.caps.maxOpsPerDay,
-  };
-}
-
-/** A policy-legal no-op: approve a dust allowance to the allowlisted router. */
-function selfTestIntent(): TradeIntent {
-  return {
-    kind: "swap",
-    target: CASH.USDT as `0x${string}`,
-    sellToken: CASH.USDT as `0x${string}`,
-    buyToken: CASH.USDT as `0x${string}`,
-    sellAmountRaw: 1n, // 0.000001 USDG
-    notionalUsdg: 1n,
   };
 }
 
@@ -199,24 +147,12 @@ function selfTestIntent(): TradeIntent {
 interface ActiveAgent {
   grant: StoredGrant;
   agentId: string;
-  client: PublicClient;
+  conn: Connection;
+  /** Null unless live trading is on — paper mode never holds a signer. */
   executor: AgentExecutor | null;
-  /**
-   * The brokerage rail's executor — a SIBLING of `executor`, never a widening
-   * of it (DESIGN.md §4): an equity order has no calldata and no tx hash, so
-   * the two rails share no type. Null today everywhere: the live implementation
-   * is step 6, gated on a funded Agentic account and tools/list read on the
-   * wire. Equity-order intents fall back to the paper order executor, which is
-   * exactly the posture the plan wants until then — and note the fork is on the
-   * INTENT KIND, not on this field's presence, unlike the EVM rail's
-   * "grant but no signer = paper" convention (paperActive, above).
-   */
-  orderExecutor: OrderExecutor | null;
   limits: AgentLimits;
-  /** True only when breakerAddress has CODE on the grant chain — otherwise the
-   * on-chain read would silently fail open (.catch → "not tripped"). */
-  breakerLive: boolean;
 }
+
 
 async function main() {
   initStore();
@@ -231,54 +167,37 @@ async function main() {
   };
 
   let cfg = resolveConfig();
-  setMainnetRpc(cfg.rpcMainnet);
   let connKey = connectionKey(cfg);
   let stratKey = strategyKey(cfg);
   let watchTokens = watchTokensFor(cfg.basketSymbols, cfg.customTokens);
 
   // ── paper trading plumbing ────────────────────────────────────────────
-  // Paper mode = a grant but no signer: fills simulate at live oracle prices.
+  // Paper mode = no signer: fills simulate at live market prices.
   let lastPrices: Map<string, PriceQuote> = new Map();
   const paperActive = () => !!active && !active.executor && cfg.paperTradingEnabled;
   function paperPriceOf(
-    token: `0x${string}`,
+    token: string,
   ): { priceUsd: number; stale: boolean; source: PriceQuote["source"] } | null {
-    const t = watchTokens.find((w) => w.address.toLowerCase() === token.toLowerCase());
+    const t = watchTokens.find((w) => w.address === token);
     const p = t ? lastPrices.get(t.symbol) : undefined;
-    return p ? { priceUsd: Number(p.price8) / 1e8, stale: p.stale, source: p.source } : null;
+    return p ? { priceUsd: priceToNumber(p.price), stale: p.stale, source: p.source } : null;
   }
-  const paperSymbolOf = (token: `0x${string}`) =>
-    watchTokens.find((w) => w.address.toLowerCase() === token.toLowerCase())?.symbol ?? null;
-  /**
-   * Live ERC-8056 multipliers, refreshed each paper tick.
-   *
-   * Paper mode never reads balances, so it never went through readPositions and
-   * never saw a multiplier — which meant a stock split halved the paper book and
-   * could retire an agent over a corporate action that cost nothing. Returning
-   * null (not 1.0) for an unread token is deliberate: the fill path refuses
-   * rather than guessing a share count it would then hold onto.
-   */
-  let lastMultipliers: Map<string, bigint> = new Map();
-  const paperMultiplierOf = (token: `0x${string}`): number | null => {
-    const t = watchTokens.find((w) => w.address.toLowerCase() === token.toLowerCase());
-    if (!t) return null;
-    const m = lastMultipliers.get(t.symbol);
-    return m === undefined ? null : Number(m) / 1e18;
-  };
-  const paperPositionsOf = (shares: Record<string, { token: `0x${string}`; shares: number }>): PaperPosition[] =>
+  const paperSymbolOf = (token: string) =>
+    watchTokens.find((w) => w.address === token)?.symbol ?? null;
+  const paperPositionsOf = (shares: Record<string, { token: string; shares: number }>): PaperPosition[] =>
     Object.entries(shares).map(([symbol, v]) => ({ symbol, token: v.token, shares: v.shares }));
 
   function makeStrategy(c: ResolvedConfig): Strategy {
     return buildStrategy(c.strategy, {
-      swapRouter: swapRouterFor(c),
+      swapProgram: swapProgramFor(c),
       // Resolve legs against the full watch set, so a selected memecoin is a
       // leg a strategy can actually trade rather than a balance it can only see.
       universe: watchTokensFor(c.basketSymbols, c.customTokens),
       trench: {
-        usdgToken: CASH.USDT as `0x${string}`,
+        usdgToken: CASH.USDC as string,
         candidates: trenchCandidates,
         open: trenchOpen,
-        liquidityOf: (token) => lastLiquidityUsd.get(token.toLowerCase()) ?? null,
+        liquidityOf: (token) => lastLiquidityUsd.get(token) ?? null,
       },
       usdg6: usdg,
       basketSymbols: c.basketSymbols,
@@ -308,13 +227,9 @@ async function main() {
 
     if (nextConn !== connKey) {
       console.log("[settings] connection settings changed — re-arming");
-      setMainnetRpc(next.rpcMainnet);
-      // Cached routes were read through the OLD endpoint. Keeping them would
-      // serve one chain's prices while pointed at another.
-      poolPrices.reset();
       if (active) {
         await addEvent(active.agentId, "ok", "connection settings changed — re-arming executor");
-        active = null; // syncGrant re-arms with the new bundler/RPC this tick
+        active = null; // syncGrant re-arms with the new RPC / live-trading setting this tick
       }
       connKey = nextConn;
     }
@@ -330,15 +245,12 @@ async function main() {
       stratKey = nextStrat;
     }
     cfg = next;
-    // Adding a token in /settings is the common way this drifts — say so on the
-    // next tick rather than at the next re-arm, which might never come.
-    if (active) await noteTokenCoverage(active.agentId);
   }
 
   let spentTodayUsdg = 0n;
   let opsToday = 0;
   let highWaterMarkUsdg = 0n;
-  let lastSequencerUp = true;
+  let lastNetworkUp = true;
   // A feedless holding never resolves, so warn ONCE while it's held rather than
   // every tick forever. Resets when the book is valuable again.
   let notedUnpriced = false;
@@ -353,112 +265,55 @@ async function main() {
   // valued — the total is then a partial sum, and judging a drawdown on it would
   // read the missing asset as a loss and refuse the very sell that clears it.
   let lastEquityKnown = true;
-  let lastGasWei = 0n; // updated each tick; feeds the low-gas Telegram alert
+  let lastLamports = 0n; // updated each tick; feeds the low-SOL Telegram alert
   let notifierHandle: ReturnType<typeof startNotifier> | null = null;
 
-  // Uniswap TWAPs for tokens with no Chainlink feed. Cached across ticks — the
-  // window is 15 minutes, so re-reading three pools every 15 seconds buys
-  // nothing and costs a great deal of RPC.
-  const poolPrices = createPoolPriceReader();
-  // Feedless tokens the guard REFUSED, symbol → reason. Reported when the set
+  // Tokens the market REFUSED to price, symbol → reason. Reported when the set
   // changes rather than every tick, and reused to explain why the book can't be
-  // valued instead of the useless "has no price feed".
+  // valued instead of a useless "no price".
   let poolRefusals = new Map<string, string>();
   let lastRefusalKey: string | null = null;
 
   /**
-   * Price the feedless part of the watch set from Uniswap and merge it into the
-   * tick's price map.
-   *
-   * This is what makes a memecoin a real holding rather than a hole in the book,
-   * and it is deliberately the ONLY place a non-Chainlink price enters the
-   * system. Every quote it returns has already passed the depth floor and the
-   * spot-vs-TWAP divergence band; anything that didn't comes back as a refusal
+   * Read prices for the watch set. This is the ONLY place a price enters the
+   * system. Every quote it returns has passed the depth floor and the
+   * cross-source divergence band; anything that didn't comes back as a refusal
    * with a reason, and stays unpriced. Refusing is the safe outcome — equity and
    * the drawdown breaker read these numbers.
    */
-  async function mergePoolPrices(prices: Map<string, PriceQuote>, agentId: string): Promise<void> {
-    // Memecoins only, not merely "feedless". A Stock Token whose feed hasn't
-    // been published yet (BE today) is still ERC-8056: its value scales with
-    // uiMultiplier, while a pool quotes the whole-token price that already
-    // includes any split. Pricing one from a pool would need that difference
-    // handled everywhere it flows, so it simply isn't offered — such a token
-    // stays honestly unvalued until Chainlink lists it.
-    const feedless = watchTokens.filter((t) => t.chainlinkFeed === null && t.kind === "memecoin");
-    if (!feedless.length) {
-      poolRefusals = new Map();
-      lastRefusalKey = null;
-      return;
-    }
-    const { quotes, refused } = await poolPrices.read({
-      // Pools live on MAINNET, like the feeds — a testnet grant still values its
-      // book against the real market rather than against nothing.
-      client: mainnetClient(),
-      tokens: feedless,
-      guard: {
-        minLiquidityUsdg: usdg6Fixed(cfg.minPoolLiquidityUsdg),
-        maxDivergenceBps: cfg.maxPriceDivergenceBps,
-      },
-      nowSec: Math.floor(Date.now() / 1000),
+  async function readMarket(agentId: string): Promise<{ prices: Map<string, PriceQuote>; failed: boolean }> {
+    const m = await readMarketPrices(watchTokens, {
+      minLiquidityUsd: cfg.minPoolLiquidityUsdg,
+      maxDivergenceBps: cfg.maxPriceDivergenceBps,
     });
-    // Chainlink is never overwritten: a feedless token is one with no feed, so
-    // these keys can't collide — but merging in this direction makes that
-    // explicit rather than incidental.
-    for (const [symbol, quote] of quotes) if (!prices.has(symbol)) prices.set(symbol, quote);
+    if (m.failed) return { prices: new Map(), failed: true };
     // Depth per token, so a trench exit can tell a drain from a price move.
-    for (const t of feedless) {
-      const q = quotes.get(t.symbol);
-      if (!q?.detail) continue;
-      const m = /\$([\d,]+)\s+deep/.exec(q.detail);
-      if (m) lastLiquidityUsd.set(t.address.toLowerCase(), Number(m[1]!.replace(/,/g, "")));
+    for (const t of watchTokens) {
+      const liq = m.liquidityUsd.get(t.symbol);
+      if (liq !== undefined) lastLiquidityUsd.set(t.address, liq);
     }
-
-    poolRefusals = new Map(refused.map((r) => [r.symbol, r.reason]));
-    // Key on the refusal KIND, never the prose. The reasons embed a live pool
-    // balance and a divergence percentage, so a key built from them changes
-    // every time anyone trades — and "tell the owner when this changes" would
-    // become a warn row every tick, forever, burying the warnings that matter.
-    const key = refused
-      .map((r) => `${r.symbol}:${r.kind}`)
-      .sort()
-      .join("|");
-    if (key === lastRefusalKey) return;
-    lastRefusalKey = key;
-    if (!refused.length) return;
-    const lines = refused.map((r) => `${r.symbol} (${r.reason})`).join("; ");
-    console.log(`[price] refusing to value ${lines}`);
-    await addEvent(
-      agentId,
-      "warn",
-      `won't put a price on ${lines}. A price off a pool that shallow can be moved by ` +
-        `whoever wants to move it, and it would feed your equity and drawdown breaker — ` +
-        `so it stays unpriced rather than wrong.`,
-    );
+    poolRefusals = m.refusals;
+    // Key on WHICH tokens are refused, never the prose: the reasons embed live
+    // pool balances, so a key built from them would change every time anyone
+    // trades and become a warn row every tick, burying the ones that matter.
+    const key = [...m.refusals.keys()].sort().join("|");
+    if (key !== lastRefusalKey) {
+      lastRefusalKey = key;
+      if (m.refusals.size > 0) {
+        const lines = [...m.refusals].map(([sym, why]) => `${sym} (${why})`).join("; ");
+        console.log(`[price] refusing to value ${lines}`);
+        await addEvent(
+          agentId,
+          "warn",
+          `won't put a price on ${lines}. A price off a pool that shallow can be moved by ` +
+            `whoever wants to move it, and it would feed your equity and drawdown breaker — ` +
+            `so it stays unpriced rather than wrong.`,
+        );
+      }
+    }
+    return { prices: m.prices, failed: false };
   }
 
-  /**
-   * Tokens the owner listed in settings that the CURRENT signature can't
-   * approve. Adding a token to settings can't widen an already-signed session
-   * key — that's the whole point of the wall — so the two lists can legitimately
-   * disagree, and the owner has to be told which side is short. Otherwise the
-   * first they'd hear of it is a sell reverting at the wall, holding a memecoin
-   * they can't exit.
-   *
-   * Emitted when the set CHANGES (token added, or grant re-signed to cover it),
-   * not every tick: the fact is static until one side moves.
-   */
-  /**
-   * Discovery — a slow, separate poll that only ever produces a MESSAGE.
-   *
-   * Deliberately not on the trading tick. The holder gateway allows a handful of
-   * calls a minute across everything a wallet does, so polling at tick cadence
-   * would spend the allowance the owner's brain also draws on — trading one
-   * feature for another they're more likely to be relying on.
-   *
-   * Nothing here can trade. A surfaced pair still costs the owner the same two
-   * deliberate steps as one they found themselves: add it in /settings, re-sign
-   * at /grant. That is the point, not a limitation.
-   */
   /** Depth per token from the last pool read — what an exit judges a drain against. */
   const lastLiquidityUsd = new Map<string, number>();
 
@@ -466,10 +321,10 @@ async function main() {
    * Candidates the trencher may enter.
    *
    * GATED TO PAPER MODE, deliberately. In live mode a token must be added in
-   * /settings and covered by a re-signed grant before anything can touch it —
-   * that is the wall, and discovery must not become a way around it. Paper mode
-   * has no signing and no grant, so there is nothing to route around: it is the
-   * one place a discovery feed can drive entries without weakening anything.
+   * /settings and selected in the basket before anything can touch it — that is
+   * the wall, and discovery must not become a way around it. Paper mode moves no
+   * real funds, so there is nothing to route around: it is the one place a
+   * discovery feed can drive entries without weakening anything.
    *
    * Live trenching is reachable, it just costs the owner the same two deliberate
    * steps as any other token. That is the feature, not a limitation.
@@ -482,15 +337,15 @@ async function main() {
       const quote = lastPrices.get(c.symbol);
       out.push({
         symbol: c.symbol,
-        token: c.address as `0x${string}`,
+        token: c.address as string,
         decimals: c.decimals,
         // Priceable means THIS tick could price it, not that discovery once
         // could — a pool that has since thinned must not still read as fine.
-        priceable: !!quote && quote.price8 > 0n,
-        liquidityUsd: lastLiquidityUsd.get(c.address.toLowerCase()) ?? c.liquidityUsd,
+        priceable: !!quote && quote.price > 0n,
+        liquidityUsd: lastLiquidityUsd.get(c.address) ?? c.liquidityUsd,
         fdvUsd: c.fdvUsd,
         ageSec: Math.max(0, nowSec - c.firstSeen),
-        price8: quote?.price8 ?? 0n,
+        price: quote?.price ?? 0n,
       });
     }
     return out;
@@ -512,13 +367,13 @@ async function main() {
       if (basis.qtyRaw <= 0n || basis.costUsdg <= 0n) continue;
       const entry = getTrenchEntry(active.agentId, mode, t.symbol);
       if (!entry) continue; // not a trench entry — another strategy's position
-      // costUsdg(6dp) / qty(10^dec) → USD per whole token at 8dp.
-      const entryPrice8 =
-        (basis.costUsdg * 10n ** BigInt(t.decimals ?? 18) * 100n) / basis.qtyRaw;
+      // costUsdg(6dp) / qty(10^dec) → USD per whole token at PRICE_DECIMALS.
+      const entryPrice =
+        (basis.costUsdg * 10n ** BigInt(t.decimals + PRICE_DECIMALS - CASH_DECIMALS)) / basis.qtyRaw;
       out.push({
         symbol: t.symbol,
         token: t.address,
-        entryPrice8,
+        entryPrice,
         entryLiquidityUsd: entry.liquidityUsd,
         entrySec: entry.entrySec,
         costUsdg: basis.costUsdg,
@@ -527,29 +382,30 @@ async function main() {
     return out;
   }
 
+  /**
+   * Discovery — a slow, separate poll that only ever produces a MESSAGE.
+   *
+   * Deliberately not on the trading tick: DexScreener's free tier is rate
+   * limited, and a poll that starved pricing of its allowance would trade one
+   * feature for another the owner is more likely to rely on.
+   *
+   * Nothing here can trade. A surfaced token costs the owner the same two
+   * deliberate steps as one they found themselves: add it in /settings, then
+   * select it in the basket. That is the point, not a limitation.
+   */
   let lastDiscoveryAt = 0;
-  // A separate client just for the eth_getLogs scan — bsc-dataseed.binance.org
-  // (mainnetClient's RPC, trusted for trading) refuses getLogs outright. See
-  // pancake-discovery.ts's module doc. Built once, like mainnetClient itself.
-  const discoveryLogsClient = createDiscoveryClient();
-  async function runDiscovery(agentId: string): Promise<void> {
+  async function runDiscovery(agentId: string, conn: Connection): Promise<void> {
     if (!cfg.discoveryEnabled) return;
-    // No account or key needed — pancake-discovery.ts reads new pairs straight
-    // off public RPC, so discovery just needs to be turned on.
+    // No account or key needed — DexScreener's profile feed is public.
     const nowSec = Math.floor(Date.now() / 1000);
     if (nowSec - lastDiscoveryAt < cfg.discoveryIntervalMin * 60) return;
     lastDiscoveryAt = nowSec;
 
-    const found = await discoverPools({
-      client: mainnetClient(),
-      logsClient: discoveryLogsClient,
-      guard: {
-        minLiquidityUsdg: usdg6Fixed(cfg.minPoolLiquidityUsdg),
-        maxDivergenceBps: cfg.maxPriceDivergenceBps,
-      },
+    const found = await discoverTokens({
+      conn,
+      guard: { minLiquidityUsdg: usdg(cfg.minPoolLiquidityUsdg) },
       seen: seenPools(),
       known: watchTokens,
-      sinceMinutes: Math.max(60, cfg.discoveryIntervalMin * 2),
     });
 
     for (const d of found) {
@@ -557,10 +413,9 @@ async function main() {
       // quiet than repeat ourselves every poll — a feed that duplicates stops
       // being read, and the owner can always look the token up.
       markPoolSeen(d.token, d.symbol);
-      // Record the NUMBERS too, not just that we saw it. Without them a
-      // strategy asking "is this worth entering" would have to re-derive
-      // everything, and the figures it re-derived would be from a later moment
-      // than the one the owner was told about.
+      // Record the NUMBERS too, not just that we saw it, so a strategy asking "is
+      // this worth entering" isn't working from figures newer than the ones the
+      // owner was told about.
       recordCandidate({
         address: d.token,
         symbol: d.symbol,
@@ -571,36 +426,8 @@ async function main() {
       });
       const line = describeDiscovery(d);
       console.log(`[discovery] ${line}`);
-      await addEvent(
-        agentId,
-        "ok",
-        `${line} — I can't trade it until you add it in /settings and re-sign at /grant.`,
-      );
+      await addEvent(agentId, "ok", `${line} — I can't trade it until you add it in /settings.`);
     }
-  }
-
-  let lastCoverageKey: string | null = null;
-  async function noteTokenCoverage(agentId: string): Promise<void> {
-    const grant = active?.grant ?? null;
-    const { uncovered } = tokenCoverage(cfg.customTokens, grant);
-    // Registry symbols matter just as much, and used to matter MORE: /settings
-    // offers every one of them, so an owner could select a stock the signature
-    // couldn't sell without ever touching the custom-token flow.
-    const uncoveredStocks = uncoveredBasketSymbols(cfg.basketSymbols, grant);
-    const names = [...uncoveredStocks, ...uncovered.map((t) => t.symbol)];
-    const key = names.slice().sort().join(",");
-    if (key === lastCoverageKey) return;
-    lastCoverageKey = key;
-    if (!names.length) return;
-    const list = names.join(", ");
-    console.log(`[worker] grant does not cover ${list} — re-sign at /grant to trade them`);
-    await addEvent(
-      agentId,
-      "warn",
-      `your key can't sell ${list}, so buys of ${names.length === 1 ? "it are" : "them are"} refused — ` +
-        `entering a position you can't exit is the one thing no cap protects you from. ` +
-        `The tradable list is sealed into the signature; re-sign at /grant (free, same wallet, same funds).`,
-    );
   }
 
   /**
@@ -612,12 +439,12 @@ async function main() {
 
     if (!grant) {
       if (active) {
-        console.log("[kill] grant gone — session key destroyed client-side, trading halted");
+        console.log("[kill] grant gone — agent wallet disarmed, trading halted");
         await setAgentStatus(active.agentId, "killed");
         await addEvent(
           active.agentId,
           "warn",
-          "KILL SWITCH — grant discarded, session key destroyed; trading halted",
+          "KILL SWITCH — grant discarded; trading halted (the wallet and its funds are untouched — use `warden recover` to move them)",
         );
         active = null;
       }
@@ -626,82 +453,53 @@ async function main() {
 
     const unchanged =
       active &&
-      active.grant.smartAccount === grant.smartAccount &&
+      active.grant.wallet === grant.wallet &&
       active.grant.grantedAt === grant.grantedAt;
     if (unchanged) return true;
 
     const chain = chainForId(grant.chainId);
-    const rpc = chain.id === bscTestnet.id ? cfg.rpcTestnet : cfg.rpcMainnet;
-    // Effective bundler: an explicit full URL wins (advanced/Alchemy/self-host);
-    // otherwise build the Pimlico URL from just the API key + the grant's chain
-    // id, so it is always pointed at the right chain.
-    const bundlerUrl =
-      cfg.bundlerUrl || (cfg.bundlerApiKey ? pimlicoBundlerUrl(grant.chainId, cfg.bundlerApiKey) : undefined);
+    const rpc = rpcUrlFor(grant.chainId, cfg);
     const agentId = await ensureAgent(grant);
     // The soul's name is the source of truth — mirror it onto the roster.
     ensureSoul();
     await setAgentName(agentId, getName());
 
-    // Pimlico/Alchemy bundler URLs embed a chain id — a testnet bundler with a
-    // mainnet grant (or vice versa) fails every op with opaque errors. Advisory
-    // heuristic: warn loudly, never block.
-    const mismatch = bundlerChainMismatch(cfg.bundlerUrl, grant.chainId);
-    if (mismatch !== null) {
-      console.log(`[worker] WARNING: bundler URL looks like chain ${mismatch} but the grant is chain ${grant.chainId}`);
-      await addEvent(
-        agentId,
-        "warn",
-        `bundler URL looks like chain ${mismatch} but the grant is chain ${grant.chainId} — every op will fail; fix the bundler URL in /settings`,
-      );
-    }
+    const conn = makeConnection(rpc);
 
+    // LIVE TRADING needs three things at once: the owner's explicit switch, a key
+    // that provably belongs to the wallet, and mainnet (Jupiter has no devnet
+    // market, so a "live" devnet agent could only ever fail). Anything short of
+    // that stays paper — loudly, never silently.
     let executor: AgentExecutor | null = null;
-    if (bundlerUrl) {
-      executor = await createAgentExecutor({
-        chain,
-        serializedGrant: grant.serialized,
-        bundlerUrl,
-        rpcUrl: rpc,
-      });
-      console.log(`[worker] executor live — smart account ${executor.address} on chain ${chain.id}`);
+    if (cfg.liveTradingEnabled) {
+      if (grant.chainId !== SOLANA_MAINNET) {
+        console.log("[worker] live trading is on but the grant is not mainnet — staying in paper mode");
+        await addEvent(agentId, "warn", "live trading needs a mainnet grant (Jupiter has no devnet market) — staying in paper mode");
+      } else {
+        try {
+          const keypair = keypairFromGrant(grant);
+          executor = createAgentExecutor({ keypair, conn, jupiter: { apiKey: cfg.jupiterApiKey } });
+          console.log(`[worker] LIVE — signing as ${executor.address} on ${chain.label}`);
+        } catch (e) {
+          const why = e instanceof Error ? e.message : String(e);
+          console.log(`[worker] live trading refused: ${why} — staying in paper mode`);
+          await addEvent(agentId, "err", `live trading refused: ${why} — staying in paper mode`);
+        }
+      }
     } else {
       console.log(
         cfg.paperTradingEnabled
-          ? "[worker] PAPER MODE — fills simulate at live oracle prices, nothing signs. Add a Pimlico key in /settings to trade live."
-          : "[worker] practice mode — no bundler key (add a Pimlico key in /settings to trade live). Policy + simulation still run.",
+          ? "[worker] PAPER MODE — fills simulate at live prices, nothing signs. Set liveTradingEnabled in /settings to trade for real."
+          : "[worker] practice mode — policy + quotes still run, nothing fills (paper trading is off).",
       );
-    }
-
-    const client = createPublicClient({ chain, transport: http(rpc) });
-
-    // The on-chain breaker is only trusted when its address has CODE on the
-    // grant chain — otherwise the tick's read silently fails open ("not
-    // tripped") while the user believes they're protected.
-    let breakerLive = false;
-    if (cfg.breakerAddress) {
-      const code = await client.getCode({ address: cfg.breakerAddress }).catch(() => undefined);
-      breakerLive = code !== undefined && code !== "0x";
-      if (!breakerLive) {
-        console.log(`[worker] breaker ${cfg.breakerAddress} has no code on chain ${chain.id} — worker-enforced drawdown only`);
-        await addEvent(
-          agentId,
-          "warn",
-          `breaker address has no code on chain ${chain.id} — on-chain drawdown protection is OFF (worker-enforced only)`,
-        );
-      }
     }
 
     active = {
       grant,
       agentId,
-      client,
+      conn,
       executor,
-      // Live brokerage execution is step 6 of the adapter plan; until the
-      // Agentic account exists and tools/list has been read, equity orders can
-      // only paper-fill.
-      orderExecutor: null,
       limits: limitsFromGrant(grant, watchTokens),
-      breakerLive,
     };
     spentTodayUsdg = usdg(await getSpentTodayUsdg(agentId));
     opsToday = await getOpsToday(agentId);
@@ -711,24 +509,22 @@ async function main() {
     await setAgentStatus(agentId, "armed");
     await addEvent(
       agentId,
-      "ok",
-      `grant armed — executor ${executor ? "live" : "stubbed"}, ` +
-        `spent ${fmt(spentTodayUsdg)} USDG / ${opsToday} ops in trailing 24h`,
+      executor ? "warn" : "ok",
+      executor
+        ? `🔴 LIVE — real swaps from ${executor.address.slice(0, 6)}…${executor.address.slice(-4)}. Caps: ` +
+            `${grant.caps.perTradeUsdg} USDC/trade, ${grant.caps.dailyUsdg}/day. Only what's in the wallet is at risk.`
+        : `grant armed — paper mode, spent ${fmt(spentTodayUsdg)} USDG / ${opsToday} ops in trailing 24h`,
     );
-    // A fresh grant may have widened (or narrowed) what it covers — re-evaluate
-    // against the current settings rather than carrying the old verdict forward.
-    lastCoverageKey = null;
-    await noteTokenCoverage(agentId);
     return true;
   }
 
   // Best-effort token → symbol for decision labels (unknown tokens → undefined).
   const symbolOfToken = (addr?: string): string | undefined => {
     if (!addr) return undefined;
-    const lc = addr.toLowerCase();
+    const lc = addr;
     return (
-      watchTokens.find((t) => t.address.toLowerCase() === lc)?.symbol ??
-      STOCK_TOKENS.find((t) => t.address.toLowerCase() === lc)?.symbol
+      watchTokens.find((t) => t.address === lc)?.symbol ??
+      STOCK_TOKENS.find((t) => t.address === lc)?.symbol
     );
   };
 
@@ -736,18 +532,14 @@ async function main() {
    * text, just the structure, so deterministic strategies + chat are attributable. */
   function describeIntent(intent: TradeIntent): { action: string; symbol?: string; sizeUsdg: number } {
     if (intent.kind === "swap") {
-      const buyingStock = intent.buyToken.toLowerCase() !== (CASH.USDT as string).toLowerCase();
+      const buyingStock = intent.buyToken !== CASH.USDC;
       return {
         action: buyingStock ? "buy" : "sell",
         symbol: symbolOfToken(buyingStock ? intent.buyToken : intent.sellToken),
         sizeUsdg: usdgNum(intent.notionalUsdg),
       };
     }
-    if (intent.kind === "transfer") return { action: "transfer", sizeUsdg: usdgNum(intent.amountUsdg) };
-    if (intent.kind === "equity-order") {
-      return { action: intent.side, symbol: intent.ticker, sizeUsdg: usdgNum(intent.notionalUsdg) };
-    }
-    return { action: intent.kind, sizeUsdg: usdgNum(intent.amountUsdg) };
+    return { action: "transfer", sizeUsdg: usdgNum(intent.amountUsdg) };
   }
 
   /** Guarantee the intent carries a decisionId + a persisted decision row before it
@@ -785,7 +577,7 @@ async function main() {
     if (cfg.strategy === "trencher") {
       const tok = watchTokens.find((t) => t.symbol === f.symbol);
       if (f.side === "buy" && tok) {
-        setTrenchEntry(agentId, mode, f.symbol, lastLiquidityUsd.get(tok.address.toLowerCase()) ?? 0);
+        setTrenchEntry(agentId, mode, f.symbol, lastLiquidityUsd.get(tok.address) ?? 0);
       }
       // Flat again: forget the baseline so a later re-entry starts fresh rather
       // than being judged against a position that closed hours ago.
@@ -819,12 +611,12 @@ async function main() {
    * mergePoolPrices. A strategy cannot reach it, which is the whole point: the
    * budget on unpriceable positions must not be bypassable by the code it bounds.
    *
-   * Returns undefined for non-swaps, so vault moves and transfers are untouched.
+   * Returns undefined for non-swaps, so transfers are untouched.
    */
   function scoutContextFor(intent: TradeIntent): ScoutContext | undefined {
     if (intent.kind !== "swap" || !active) return undefined;
     const symbol = symbolOfToken(intent.buyToken);
-    const buyUnpriceable = lastUnpriceable.has(intent.buyToken.toLowerCase());
+    const buyUnpriceable = lastUnpriceable.has(intent.buyToken);
     return {
       limits: {
         enabled: cfg.scoutEnabled,
@@ -838,6 +630,39 @@ async function main() {
           : 0n,
       quarantinedUsdg: lastQuarantinedUsdg,
     };
+  }
+
+  /** Token decimals by mint — registry first, then the owner's own tokens. */
+  function decimalsOf(mint: string): number {
+    return (
+      watchTokens.find((t) => t.address === mint)?.decimals ??
+      STOCK_TOKENS.find((t) => t.address === mint)?.decimals ??
+      (mint === CASH.USDC ? CASH_DECIMALS : 9)
+    );
+  }
+
+  /**
+   * "Can I get back out of what I'm about to buy?" — answered from LIVE Jupiter
+   * quotes, never assumed. Only buys of a non-cash token need it. Any failure to
+   * find out (network, no route) is "no exit": the safe answer is no.
+   */
+  async function exitContextFor(intent: TradeIntent): Promise<ExitContext | undefined> {
+    if (intent.kind !== "swap" || intent.buyToken === CASH.USDC) return undefined;
+    const jup = { apiKey: cfg.jupiterApiKey };
+    try {
+      const buy = await getQuote(
+        { inputMint: intent.sellToken, outputMint: intent.buyToken, amount: intent.sellAmountRaw, slippageBps: cfg.slippageBps },
+        jup,
+      );
+      if (!buy) return { buyHasExitRoute: false };
+      const exit = await hasExitRoute(
+        { tokenMint: intent.buyToken, cashMint: CASH.USDC, tokenAmountRaw: buy.outAmount, slippageBps: cfg.slippageBps },
+        jup,
+      );
+      return { buyHasExitRoute: exit.ok };
+    } catch {
+      return { buyHasExitRoute: false };
+    }
   }
 
   async function processIntent(
@@ -859,13 +684,9 @@ async function main() {
       equityKnown,
       nowSec: Math.floor(Date.now() / 1000),
     };
-    const verdict = checkPolicy(intent, limits, state, scoutContextFor(intent));
-    const notional =
-      intent.kind === "swap" || intent.kind === "equity-order" ? intent.notionalUsdg : intent.amountUsdg;
-    // trades.target is NOT NULL and EVM-shaped; the ticker is the honest analog
-    // on the broker rail. Step 5's schema work gives broker rows their own
-    // columns — until then the ticker in `target` keeps the tape readable.
-    const tradeTarget = intent.kind === "equity-order" ? intent.ticker : intent.target;
+    const verdict = checkPolicy(intent, limits, state, scoutContextFor(intent), await exitContextFor(intent));
+    const notional = intent.kind === "swap" ? intent.notionalUsdg : intent.amountUsdg;
+    const tradeTarget = intent.target;
 
     if (!verdict.ok) {
       console.log(`[policy] REJECTED ${intent.kind}: ${verdict.rule} — ${verdict.detail}`);
@@ -874,6 +695,8 @@ async function main() {
         agent_id: agentId,
         kind: intent.kind,
         target: tradeTarget,
+        sell_token: intent.kind === "swap" ? intent.sellToken : undefined,
+        buy_token: intent.kind === "swap" ? intent.buyToken : undefined,
         amount_usdg: usdgNum(notional),
         status: "rejected",
         reject_rule: verdict.rule,
@@ -881,99 +704,12 @@ async function main() {
       return;
     }
 
-    if (intent.kind === "equity-order") {
-      // ── THE BROKER LANE — paper-only until step 6 ─────────────────────────
-      // Two-stage policy on this rail, and the second stage is the one that
-      // counts: there is no account contract re-checking amounts behind us
-      // (DESIGN.md §5), so checkPolicy runs once on the proposed notional
-      // (above, shared with every rail) and AGAIN on the terms review()
-      // returns — fees and slippage included. place() is unreachable except
-      // downstream of a review that passed both.
-      const orderExec =
-        active.orderExecutor ??
-        createPaperOrderExecutor({
-          priceUsd8Of: (ticker) => lastPrices.get(ticker)?.price8 ?? null,
-          slippageBps: cfg.slippageBps,
-        });
-      const order = { ticker: intent.ticker, side: intent.side, notionalUsdg: intent.notionalUsdg };
-      let review;
-      try {
-        review = await orderExec.review(order);
-      } catch (e) {
-        const reason = e instanceof Error ? e.message : String(e);
-        console.log(`[order] review refused ${intent.ticker}: ${reason}`);
-        await addEvent(agentId, "warn", `order review refused: ${reason}`);
-        await recordTrade({
-          agent_id: agentId,
-          kind: intent.kind,
-          target: tradeTarget,
-          amount_usdg: usdgNum(notional),
-          status: "rejected",
-          reject_rule: `review: ${reason}`,
-        });
-        return;
-      }
-
-      const reviewed = checkPolicy({ ...intent, notionalUsdg: review.notionalUsdg }, limits, state);
-      if (!reviewed.ok) {
-        console.log(`[policy] REJECTED reviewed terms for ${intent.ticker}: ${reviewed.rule}`);
-        await addEvent(
-          agentId,
-          "warn",
-          `reviewed order terms exceed the wall: ${reviewed.rule} — ${reviewed.detail}`,
-        );
-        await recordTrade({
-          agent_id: agentId,
-          kind: intent.kind,
-          target: tradeTarget,
-          amount_usdg: usdgNum(review.notionalUsdg),
-          status: "rejected",
-          reject_rule: reviewed.rule,
-        });
-        return;
-      }
-
-      const placed = await orderExec.place(order, review);
-      // Counters move on the REVIEWED notional — the amount the wall approved.
-      spentTodayUsdg += review.notionalUsdg;
-      opsToday += 1;
-      console.log(`[order] ${review.detail} (${placed.status}, ${placed.orderId})`);
-      await addEvent(agentId, "ok", `📜 ${review.detail} — inside the wall, nothing signed`);
-      // Paper fills are exact, so basis and realized P&L are the real thing —
-      // same 'paper' mode and 1e18-per-share convention as the EVM paper path.
-      // The 'brokerage' BasisMode (and the brokerage cash ledger) arrive with
-      // step 5; until then paper equities are basis-tracked, not cash-tracked.
-      const booked = placed.fill
-        ? bookFill(
-            agentId,
-            "paper",
-            {
-              side: placed.fill.side,
-              symbol: placed.fill.symbol,
-              qtyRaw: placed.fill.qtyRaw1e18,
-              cashUsdg: placed.fill.cashUsdg,
-              priceUsd: placed.fill.priceUsd,
-            },
-            "paper",
-          )
-        : null;
-      await recordTrade({
-        agent_id: agentId,
-        kind: intent.kind,
-        target: tradeTarget,
-        amount_usdg: usdgNum(review.notionalUsdg),
-        status: "paper",
-        sim_quote_out: review.detail,
-        ...(booked ?? {}),
-      });
-      return;
-    }
     if (!executor) {
       if (!cfg.paperTradingEnabled) {
-        console.log(`[policy] approved ${intent.kind} — execution stubbed (no bundler, paper trading off)`);
+        console.log(`[policy] approved ${intent.kind} — execution stubbed (live trading off, paper trading off)`);
         return;
       }
-      // ── PAPER FILL: same wall, simulated execution at the live oracle px ──
+      // ── PAPER FILL: same wall, simulated execution at the live market price ──
       const bookRow = await getPaperBook(agentId, cfg.paperStartUsdg);
       const fill = applyPaperIntent(
         intent,
@@ -982,8 +718,7 @@ async function main() {
         {
           priceUsdOf: paperPriceOf,
           symbolOf: paperSymbolOf,
-          multiplierOf: paperMultiplierOf,
-          usdgAddress: CASH.USDT as `0x${string}`,
+          usdgAddress: CASH.USDC,
           slippageBps: cfg.slippageBps,
           notionalUsdg: usdgNum(notional),
         },
@@ -1007,12 +742,12 @@ async function main() {
         hwmUsdg: bookRow.hwmUsdg,
         shares: Object.fromEntries(fill.positions.map((p) => [p.symbol, { token: p.token, shares: p.shares }])),
       });
-      if (intent.kind !== "vault-withdraw") spentTodayUsdg += notional;
+      spentTodayUsdg += notional;
       opsToday += 1;
       console.log(`[paper] ${fill.receipt}`);
       await addEvent(agentId, "ok", `📜 ${fill.receipt} — inside the wall, nothing signed`);
       // Book the fill against the running cost basis. Paper fills are EXACT (we
-      // know the shares and the cash), so realized P&L here is the real thing.
+      // know the amount and the cash), so realized P&L here is the real thing.
       const booked = fill.fill
         ? bookFill(
             agentId,
@@ -1020,16 +755,16 @@ async function main() {
             {
               side: fill.fill.side,
               symbol: fill.fill.symbol,
-              // Paper carries no ERC-8056 multiplier (1 share = 1e18 raw), the same
-              // convention the tick uses when it values the paper book.
-              qtyRaw: BigInt(Math.round(fill.fill.shares * 1e18)),
+              // Whole tokens → raw units at the token's own decimals, the same
+              // unit a live balance and the trench entry price are measured in.
+              qtyRaw: BigInt(Math.round(fill.fill.shares * 10 ** decimalsOf(fill.fill.token))),
               cashUsdg: usdg(fill.fill.cashUsdg),
               priceUsd: fill.fill.priceUsd,
             },
             "paper",
           )
         : null;
-      // The paper book rounds share counts to 6dp while basis tracks exact raw
+      // The paper book rounds quantities to 6dp while basis tracks exact raw
       // units, so a fully-closed position can leave sub-dust basis behind. The
       // book is the source of truth for what's held: if the symbol is gone from
       // it, the basis is flat too — otherwise stale dust would silently become
@@ -1051,183 +786,76 @@ async function main() {
       return;
     }
 
+    // ── LIVE ───────────────────────────────────────────────────────────────
     // Reserve spend/ops BEFORE the await-heavy execution and roll back on
     // failure. Incrementing only after success opens a TOCTOU window: a chat
     // trade interleaved with a tick could both pass checkPolicy against the
     // same stale spentTodayUsdg and overshoot the daily cap by one action.
-    const countsSpend = intent.kind !== "vault-withdraw";
-    if (countsSpend) spentTodayUsdg += notional;
+    spentTodayUsdg += notional;
     opsToday += 1;
 
     try {
-      let txHash: `0x${string}`;
+      let signature: string;
       let sim: Pick<TradeRow, "sim_quote_out" | "sim_min_out" | "sim_fee_tier" | "sim_gas"> = {};
       // Fill economics for cost basis, taken from the pre-trade quote (we don't
       // parse receipts yet) — recorded as basis_source 'quote' so analysis never
       // mistakes an estimate for a settled figure.
       let liveFill: { side: "buy" | "sell"; symbol: string; qtyRaw: bigint; cashUsdg: bigint; priceUsd: number } | null = null;
-      // Same-token "swaps" (the selftest no-op, selfTestIntent() above) skip the
-      // quote path entirely — they are approval-leg pipeline probes, not trades.
-      // BUG FIXED HERE 2026-08-07: this comment described the intent for years,
-      // but the code never implemented it — the branch below this one required
-      // sellToken !== buyToken to enter the swap path at all, so a same-token
-      // probe fell straight through to the "no-venue" rejection instead of
-      // proving anything. Caught live: --selftest reported "done" while the
-      // recorded trade showed status "rejected"/"no-venue" — the pipeline was
-      // never actually exercised. Venue-agnostic on purpose: proving the wall
-      // enforces a policy-legal approve() doesn't depend on which router a real
-      // swap would use.
-      if (intent.kind === "swap" && intent.sellToken === intent.buyToken) {
-        const data = encodeFunctionData({
-          abi: erc20Abi,
-          functionName: "approve",
-          args: [PANCAKESWAP.swapRouter as `0x${string}`, intent.sellAmountRaw],
+
+      if (intent.kind === "swap") {
+        // quote → inspect → simulate → sign → send → confirm, all inside the
+        // executor (see executor.ts). A refusal at any step throws before a
+        // signature exists.
+        const out = await executor.swap({
+          sellMint: intent.sellToken,
+          buyMint: intent.buyToken,
+          sellAmountRaw: intent.sellAmountRaw,
+          slippageBps: cfg.slippageBps,
+          maxPriceImpactBps: cfg.maxPriceImpactBps,
+          priorityFeeMicroLamports: cfg.priorityFeeMicroLamports > 0 ? cfg.priorityFeeMicroLamports : undefined,
         });
-        txHash = await executor.execute([{ to: intent.sellToken, value: 0n, data }]);
-      } else if (intent.kind === "swap" && cfg.swapVenue === "pancakeswap" && intent.sellToken !== intent.buyToken) {
-        // Full leg: QuoterV2 simulation (reverts where the swap would) →
-        // slippage-bounded minOut → approve + exactInputSingle in one UserOp.
-        const quote = await bestRoute(active.client, {
-          tokenIn: intent.sellToken,
-          tokenOut: intent.buyToken,
-          amountIn: intent.sellAmountRaw,
-          // Most of this chain's memecoins have no direct USDT pool at all, so
-          // direct-only quoting left them permanently untradable. The router
-          // holds the intermediate leg, so this needs no extra approval.
-          via: CASH.WBNB as `0x${string}`,
-        });
-        if (!quote) {
-          console.log(`[quote] no executable PancakeSwap route for ${intent.buyToken} — skipped`);
-          await addEvent(agentId, "warn", `no PancakeSwap route for ${intent.buyToken} — swap skipped`);
-          await recordTrade({
-            agent_id: agentId,
-            kind: intent.kind,
-            target: intent.target,
-            sell_token: intent.sellToken,
-            buy_token: intent.buyToken,
-            amount_usdg: usdgNum(notional),
-            status: "rejected",
-            reject_rule: "no-route",
-          });
-          return;
-        }
-        const minOut = minOutWithSlippage(quote.amountOut, cfg.slippageBps);
-        sim = {
-          sim_quote_out: quote.amountOut.toString(),
-          sim_min_out: minOut.toString(),
-          sim_fee_tier: quote.fee,
-          sim_gas: quote.gasEstimate.toString(),
-        };
-        // Which leg is the stock? USDG in = we're buying it; USDG out = selling.
-        // The accounting assumes EXACTLY ONE leg is 6dp USDG cash; a stock→stock
-        // swap has none, and feeding an 18dp token amount into the cash field
-        // would be a 10^12 error. Book nothing rather than book nonsense.
-        {
-          const usdgAddr = (CASH.USDT as string).toLowerCase();
-          const sellIsUsdg = intent.sellToken.toLowerCase() === usdgAddr;
-          const buyIsUsdg = intent.buyToken.toLowerCase() === usdgAddr;
-          if (sellIsUsdg !== buyIsUsdg) {
-            const stockToken = sellIsUsdg ? intent.buyToken : intent.sellToken;
-            const symbol = symbolOfToken(stockToken);
-            // Quantity is always the STOCK side (18dp); cash always the USDG side (6dp).
-            // The RECEIVED side uses minOut, not the quote: the fill can come in
-            // worse than quoted but never better, so this is the conservative
-            // figure. Erring optimistic here would understate every loss.
-            const qtyRaw = sellIsUsdg ? minOut : intent.sellAmountRaw;
-            const cashUsdg = sellIsUsdg ? intent.sellAmountRaw : minOut;
-            if (symbol && qtyRaw > 0n) {
-              liveFill = {
-                side: sellIsUsdg ? "buy" : "sell",
-                symbol,
-                qtyRaw,
-                cashUsdg,
-                priceUsd: Number(cashUsdg) / 1e6 / (Number(qtyRaw) / 1e18),
-              };
-            }
-          } else {
-            await addEvent(agentId, "warn", `swap has no USDG leg — cost basis not booked for this fill`);
+        signature = out.signature;
+        const q = out.quote;
+        sim = { sim_quote_out: q.outAmount.toString(), sim_min_out: q.minOutAmount.toString() };
+        // The accounting assumes EXACTLY ONE leg is USDC cash; a token→token swap
+        // has none, and mixing decimals would be a large error. Book nothing
+        // rather than book nonsense.
+        const sellIsCash = intent.sellToken === CASH.USDC;
+        const buyIsCash = intent.buyToken === CASH.USDC;
+        if (sellIsCash !== buyIsCash) {
+          const tokenMint = sellIsCash ? intent.buyToken : intent.sellToken;
+          const symbol = symbolOfToken(tokenMint);
+          // The RECEIVED side uses the worst-case floor, not the quote: a fill can
+          // come in worse than quoted but never better, so this is the
+          // conservative figure. Erring optimistic would understate every loss.
+          const qtyRaw = sellIsCash ? q.minOutAmount : intent.sellAmountRaw;
+          const cashUsdg = sellIsCash ? intent.sellAmountRaw : q.minOutAmount;
+          if (symbol && qtyRaw > 0n) {
+            liveFill = {
+              side: sellIsCash ? "buy" : "sell",
+              symbol,
+              qtyRaw,
+              cashUsdg,
+              priceUsd: Number(cashUsdg) / 1e6 / (Number(qtyRaw) / 10 ** decimalsOf(tokenMint)),
+            };
           }
+        } else {
+          await addEvent(agentId, "warn", "swap has no USDC leg — cost basis not booked for this fill");
         }
-        // One builder, driven by the quote — so the route that was PRICED is
-        // necessarily the route that RUNS. Building these by hand at the call
-        // site is how you approve one router and swap through another, or
-        // execute a different route than the one minOut was computed against.
-        const calls = buildTradeCalls({
-          quote,
-          tokenIn: intent.sellToken,
-          tokenOut: intent.buyToken,
-          recipient: executor.address,
-          amountIn: intent.sellAmountRaw,
-          minAmountOut: minOut,
-          deadline: Math.floor(Date.now() / 1000) + 300,
-        });
-        txHash = await executor.execute(calls);
-        const venue = quote.path ? "PancakeSwap v3 via WBNB" : "PancakeSwap v3 direct";
         await addEvent(
           agentId,
           "ok",
-          `simulated ✓ ${venue} quote ${quote.amountOut} min ${minOut} @ fee ${quote.fee / 10_000}% · gas ~${quote.gasEstimate}`,
+          `simulated ✓ Jupiter ${q.route.join(" → ") || "route"} · out ${q.outAmount} (min ${q.minOutAmount}) · impact ${q.priceImpactBps}bps`,
         );
-      } else if (intent.kind === "swap") {
-        // swapVenue is a single-choice ("pancakeswap") config field kept for
-        // forward compatibility with settings.ts's file/env layering — this
-        // branch is unreachable today (there is no other value cfg.swapVenue
-        // can hold), but stays as an honest fallback rather than an
-        // unchecked assumption if that ever changes.
-        await addEvent(agentId, "warn", `swap venue "${cfg.swapVenue}" has no live BSC execution path yet — skipped`);
-        await recordTrade({
-          agent_id: agentId,
-          kind: intent.kind,
-          target: intent.target,
-          sell_token: intent.sellToken,
-          buy_token: intent.buyToken,
-          amount_usdg: usdgNum(notional),
-          status: "rejected",
-          reject_rule: "no-venue",
-        });
-        return;
-      } else if (intent.kind === "transfer") {
-        // USDG leaving the wall — user-confirmed in chat, amount capped by the
-        // grant's on-chain transfer permission AND the per-trade/daily caps
-        // checkPolicy already applied above. One call, no approvals.
-        const data = encodeFunctionData({
-          abi: erc20Abi,
-          functionName: "transfer",
-          args: [intent.recipient, intent.amountUsdg],
-        });
-        txHash = await executor.execute([{ to: CASH.USDT as `0x${string}`, value: 0n, data }]);
-      } else if (intent.kind === "vault-deposit") {
-        const data = encodeFunctionData({
-          abi: VAULT_ABI,
-          functionName: "deposit",
-          args: [intent.amountUsdg, executor.address],
-        });
-        txHash = await executor.execute([
-          {
-            to: CASH.USDT as `0x${string}`,
-            value: 0n,
-            data: encodeFunctionData({
-              abi: erc20Abi,
-              functionName: "approve",
-              args: [MORPHO.steakhouseUsdgVault as `0x${string}`, intent.amountUsdg],
-            }),
-          },
-          { to: MORPHO.steakhouseUsdgVault as `0x${string}`, value: 0n, data },
-        ]);
       } else {
-        const data = encodeFunctionData({
-          abi: VAULT_ABI,
-          functionName: "withdraw",
-          args: [intent.amountUsdg, executor.address, executor.address],
-        });
-        txHash = await executor.execute([
-          { to: MORPHO.steakhouseUsdgVault as `0x${string}`, value: 0n, data },
-        ]);
+        // USDC leaving the wallet — user-confirmed in chat, recipient must be on
+        // the grant's withdrawal allowlist (checkPolicy already enforced that).
+        signature = await executor.transferCash(intent.recipient, intent.amountUsdg);
       }
 
-      console.log(`[execute] ${intent.kind} landed: ${txHash}`);
-      await addEvent(agentId, "ok", `${intent.kind} landed (${fmt(notional)} USDG): ${txHash}`);
-      // Only a LANDED swap moves the basis — a revert must never book P&L.
+      console.log(`[execute] ${intent.kind} landed: ${signature}`);
+      await addEvent(agentId, "ok", `${intent.kind} landed (${fmt(notional)} USDG): ${signature}`);
+      // Only a LANDED swap moves the basis — a failure must never book P&L.
       const booked = liveFill ? bookFill(agentId, "live", liveFill, "quote") : null;
       await recordTrade({
         agent_id: agentId,
@@ -1236,26 +864,39 @@ async function main() {
         sell_token: intent.kind === "swap" ? intent.sellToken : undefined,
         buy_token: intent.kind === "swap" ? intent.buyToken : undefined,
         amount_usdg: usdgNum(notional),
-        tx_hash: txHash,
+        tx_hash: signature,
         status: "landed",
         ...sim,
         ...(booked ?? {}),
       });
     } catch (e) {
       // Roll back the optimistic reservation — the money didn't move.
-      if (countsSpend) spentTodayUsdg -= notional;
+      spentTodayUsdg -= notional;
       opsToday -= 1;
       const msg = e instanceof Error ? e.message : String(e);
-      // Distinguish a genuine on-chain revert (executor threw "reverted on-chain…")
-      // from a failure BEFORE submission (bundler/RPC/gas error), so the user isn't
-      // told "reverted on-chain" for something that never reached the chain. The
-      // short reason rides on reject_rule (the notifier + dashboard already read it).
-      const onChain = /reverted on-chain/i.test(msg);
-      const reason = onChain
-        ? msg.replace(/\s*\(0x[0-9a-fA-F]+\)\s*$/, "").slice(0, 90)
-        : `couldn't submit: ${msg.replace(/\s+/g, " ").slice(0, 80)}`;
+      if (e instanceof NoRouteError) {
+        console.log(`[quote] ${msg} — skipped`);
+        await addEvent(agentId, "warn", `${msg} — swap skipped`);
+        await recordTrade({
+          agent_id: agentId,
+          kind: intent.kind,
+          target: intent.target,
+          sell_token: intent.kind === "swap" ? intent.sellToken : undefined,
+          buy_token: intent.kind === "swap" ? intent.buyToken : undefined,
+          amount_usdg: usdgNum(notional),
+          status: "rejected",
+          reject_rule: "no-route",
+        });
+        return;
+      }
+      // Distinguish a genuine on-chain failure from a refusal BEFORE anything was
+      // sent (inspection, simulation, RPC) so the owner isn't told "failed
+      // on-chain" for something that never reached the chain. The short reason
+      // rides on reject_rule (the notifier + dashboard already read it).
+      const onChain = /failed on-chain/i.test(msg);
+      const reason = onChain ? msg.slice(0, 90) : `didn't send: ${msg.replace(/\s+/g, " ").slice(0, 80)}`;
       console.error(`[execute] ${intent.kind} failed:`, msg);
-      await addEvent(agentId, "err", `${intent.kind} ${onChain ? "reverted on-chain" : "failed before submit"}: ${msg.slice(0, 200)}`);
+      await addEvent(agentId, "err", `${intent.kind} ${onChain ? "failed on-chain" : "stopped before sending"}: ${msg.slice(0, 200)}`);
       await recordTrade({
         agent_id: agentId,
         kind: intent.kind,
@@ -1267,13 +908,14 @@ async function main() {
     }
   }
 
-  function heartbeat(blockNumber: bigint) {
+  function heartbeat(slot: bigint) {
     try {
       ensureHome();
       const mode = paperActive() ? "paper" : active?.executor ? "live" : "idle";
+      // `block` is the key the dashboard has always read; on Solana it carries the slot.
       writeFileSync(
         homePaths.heartbeat(),
-        JSON.stringify({ at: Math.floor(Date.now() / 1000), block: blockNumber.toString(), mode }),
+        JSON.stringify({ at: Math.floor(Date.now() / 1000), block: slot.toString(), mode }),
         "utf8",
       );
     } catch {
@@ -1281,107 +923,125 @@ async function main() {
     }
   }
 
+  // A read-only connection for ticks where no agent is armed yet (heartbeat only).
+  let idleConn: { url: string; conn: Connection } | null = null;
+  function connFor(): Connection {
+    if (active) return active.conn;
+    const url = rpcUrlFor(SOLANA_MAINNET, cfg);
+    if (!idleConn || idleConn.url !== url) idleConn = { url, conn: makeConnection(url) };
+    return idleConn.conn;
+  }
+
   async function tick() {
     await refreshConfig();
     const armed = await syncGrant();
 
-    const market = await readMarketSafety();
-    heartbeat(market.blockNumber);
-    console.log(
-      `[tick] mainnet block ${market.blockNumber} · sequencer ${market.sequencerUp ? "up" : "DOWN"} · ` +
-        `${market.pausedTokens.size} paused · ${market.staleFeeds.size} stale feeds`,
-    );
+    // The slot doubles as the liveness probe: if the RPC can't answer, nothing
+    // else this tick can be trusted either.
+    let slot = 0n;
+    let networkUp = true;
+    try {
+      slot = BigInt(await connFor().getSlot());
+    } catch {
+      networkUp = false;
+    }
+    heartbeat(slot);
+    console.log(`[tick] ${chainForId(active?.grant.chainId ?? SOLANA_MAINNET).label} slot ${slot} · rpc ${networkUp ? "up" : "DOWN"}`);
 
-    if (active && market.sequencerUp !== lastSequencerUp) {
+    if (active && networkUp !== lastNetworkUp) {
       await addEvent(
         active.agentId,
-        market.sequencerUp ? "ok" : "warn",
-        market.sequencerUp ? "sequencer recovered — resuming" : "sequencer DOWN — all trading paused",
+        networkUp ? "ok" : "warn",
+        networkUp ? "RPC recovered — resuming" : "RPC unreachable — all trading paused",
       );
     }
-    lastSequencerUp = market.sequencerUp;
+    lastNetworkUp = networkUp;
 
     if (!armed || !active) return;
-    const { grant, agentId, client } = active;
+    if (!networkUp) return;
+    const { grant, agentId, conn } = active;
 
     if (Math.floor(Date.now() / 1000) >= grant.expiresAt) {
-      console.log("[expiry] session key expired — agent retired");
+      console.log("[expiry] grant expired — agent retired");
       await setAgentStatus(agentId, "expired");
-      await addEvent(agentId, "warn", "session key expired — agent retired (grant a new key to redeploy)");
+      await addEvent(agentId, "warn", "grant expired — agent retired (create a new wallet grant to redeploy)");
       active = null;
       return;
     }
 
-    // Pool TWAPs for the feedless tokens land BEFORE anything reads a price, so
-    // positions, equity, paper fills and the strategy all see the same map.
-    await mergePoolPrices(market.prices, agentId);
-
-    // Feed prices land BEFORE the book read so paper valuation uses this tick's px.
+    // Prices land BEFORE anything reads one, so positions, equity, paper fills
+    // and the strategy all see the same map.
+    const market = await readMarket(agentId);
+    if (market.failed) {
+      console.log("[tick] price sources unreachable — holding (equity + breaker skipped, not a real drawdown)");
+      await addEvent(agentId, "warn", "price sources unreachable this tick — trading + equity paused (fail-closed); this is a data gap, not a loss");
+      return;
+    }
     lastPrices = market.prices;
 
     const paper = paperActive();
-    let balances: { ethWei: bigint; cashUsdg: bigint; vaultUsdg: bigint };
+    let balances: { lamports: bigint; cashUsdg: bigint };
     let positions: Position[];
-    // Symbols the account HOLDS but couldn't be valued this tick (feed/multiplier
-    // read failed). Valuing them at 0 would crater equity and can trip the drawdown
+    // Symbols the account HOLDS but couldn't be valued this tick (price source
+    // failed). Valuing them at 0 would crater equity and can trip the drawdown
     // breaker on a transient hiccup — so a non-empty list means "hold this tick".
     let missingPrice: string[] = [];
-    // Held assets with no feed AT ALL (every memecoin). Separate from the above
-    // because this never resolves — see the structural-gap branch below.
+    // Held assets the market REFUSED to price (too shallow, sources disagree).
+    // Separate because this does not resolve by waiting — see the quarantine below.
     let unpricedByDesign: string[] = [];
     if (paper) {
-      // The book IS the paper ledger, marked to market at the live oracle px.
+      // The book IS the paper ledger, marked to market at the live price.
       const bookRow = await getPaperBook(agentId, cfg.paperStartUsdg);
-      balances = { ethWei: 0n, cashUsdg: usdg(bookRow.cashUsdg), vaultUsdg: usdg(bookRow.vaultUsdg) };
+      balances = { lamports: 0n, cashUsdg: usdg(bookRow.cashUsdg) };
       positions = [];
-      // Multipliers are a property of the token, not of a holding, so they matter
-      // just as much to a simulated position as a funded one. An unreadable one
-      // goes to missingPrice, which holds the tick — the same fail-closed rule
-      // readPositions uses, and for the same reason: valuing a post-split
-      // position at the pre-split multiplier books a drawdown that never happened.
-      const mults = await readMultipliers(client, watchTokens);
-      lastMultipliers = mults.multipliers;
       for (const p of paperPositionsOf(bookRow.shares)) {
         if (p.shares <= 0) continue;
         const px = paperPriceOf(p.token);
-        const mul = mults.multipliers.get(p.symbol);
-        if (!px || mul === undefined) {
-          missingPrice.push(p.symbol);
+        if (!px) {
+          // Priced-then-refused is a quarantine case; never-priced is a data gap.
+          (poolRefusals.has(p.symbol) ? unpricedByDesign : missingPrice).push(p.symbol);
           continue;
         }
-        // `shares` is split-invariant, so it IS the raw balance in 18dp terms and
-        // the real multiplier applies on top — exactly the on-chain arithmetic.
-        const rawBalance = BigInt(Math.round(p.shares * 1e18));
-        const price8 = BigInt(Math.round(px.priceUsd * 1e8));
+        const decimals = decimalsOf(p.token);
+        const rawBalance = BigInt(Math.round(p.shares * 10 ** decimals));
+        const price = market.prices.get(p.symbol)!.price;
         positions.push({
           symbol: p.symbol,
           token: p.token,
           rawBalance,
-          uiMultiplier: mul,
-          // The paper book normalises to 18dp regardless of the real token's
-          // decimals. This labels the number that's actually here, not the
-          // on-chain convention.
-          decimals: 18,
-          price8,
+          decimals,
+          price,
           priceStale: px.stale,
           priceSource: px.source,
           // Same helper the funded path uses, so paper and live can't drift into
           // two different definitions of what a position is worth.
-          valueUsdg: positionValueUsdg({ rawBalance, uiMultiplier: mul, price8, decimals: 18 }),
+          valueUsdg: positionValueUsdg({ rawBalance, price, decimals }),
         });
       }
     } else {
-      const [bal, posRead] = await Promise.all([
-        readAccountBalances(client, grant.smartAccount),
-        readPositions(client, grant.smartAccount, watchTokens, market.prices),
-      ]);
-      balances = bal;
+      let bal: AccountBalances;
+      try {
+        bal = await readAccountBalances(conn, grant.wallet);
+      } catch (e) {
+        // An unreadable wallet must never read as an empty one: "empty" is a 100%
+        // drawdown and would trip the breaker on an RPC hiccup.
+        console.log(`[tick] couldn't read the wallet (${e instanceof Error ? e.message : e}) — holding`);
+        await addEvent(agentId, "warn", "couldn't read the wallet this tick — trading + equity paused (fail-closed)");
+        return;
+      }
+      const posRead = readPositions({
+        balances: bal,
+        tokens: watchTokens,
+        prices: market.prices,
+        refusals: poolRefusals,
+      });
+      balances = { lamports: bal.lamports, cashUsdg: bal.cashUsdg };
       positions = posRead.positions;
       missingPrice = posRead.missingPrice;
       unpricedByDesign = posRead.unpricedByDesign;
     }
 
-    // TRANSIENT gap: a feed exists but didn't read this tick. A held position we
+    // TRANSIENT gap: held, but the price didn't read this tick. A held position we
     // can't price is NOT worth zero — recording it as such books a phantom
     // drawdown that trips the breaker. Hold and retry; the next full-coverage
     // tick resumes on its own.
@@ -1391,23 +1051,8 @@ async function main() {
       return;
     }
 
-    // STRUCTURAL gap: the asset has no feed at all, so waiting changes nothing.
-    // Treating this like the transient case froze the tick FOREVER — no equity,
-    // no breaker, and no strategy run, which meant no way to sell out of the
-    // position. Unvaluable must mean "don't judge", never "don't act".
-    //
-    // So: value what we can and keep trading, but do NOT pretend to know equity.
-    // The book is genuinely unknown, not lower — publishing a partial total would
-    // understate it and trip the drawdown breaker on arithmetic rather than loss.
-    // Equity, the HWM, the performance fee and the breaker are all skipped for
-    // this tick; strategies still run, so the owner can always get out.
     // QUARANTINE. An unpriceable holding is carried at what it COST — a
     // historical fact nobody can push — instead of blinding the whole book.
-    //
-    // This used to pause equity, the high-water mark, the fee accrual and the
-    // drawdown breaker outright, for every position the owner held, the moment
-    // ONE dust token became unpriceable. The deep, Chainlink-priced majority of
-    // the book lost its safety net over an asset worth pennies.
     //
     // Carrying at cost is NOT a valuation and is labelled as such everywhere it
     // surfaces. It keeps the arithmetic sound so the breaker can go on judging
@@ -1419,48 +1064,39 @@ async function main() {
       (symbol) => getBasis(agentId, paper ? "paper" : "live", symbol).costUsdg,
       (symbol) => poolRefusals.get(symbol),
     );
-    // The book is only genuinely UNKNOWN when a quarantined holding has no
-    // recorded cost either — then we know neither what it's worth nor what was
-    // paid, and there is no honest number to put in. When the agent bought it,
-    // the basis is on record and cost carries the arithmetic just fine.
     // Publish what the scout ceiling judges against. A token is unpriceable if
     // this tick produced no price for it — which covers both a held position we
     // couldn't value AND a watched token we've never bought, since neither has
     // an entry in the price map. That second case is the one that matters: it's
     // the fresh launch the owner is deciding whether to scout into.
-    lastUnpriceable = new Set(
-      watchTokens
-        .filter((t) => !market.prices.has(t.symbol))
-        .map((t) => t.address.toLowerCase()),
-    );
+    lastUnpriceable = new Set(watchTokens.filter((t) => !market.prices.has(t.symbol)).map((t) => t.address));
     lastQuarantinedUsdg = quarantine.totalCostUsdg;
 
+    // The book is only genuinely UNKNOWN when a quarantined holding has no
+    // recorded cost either — then we know neither what it's worth nor what was
+    // paid, and there is no honest number to put in.
     const unknownCost = quarantine.holdings.filter((h) => h.costUsdg === 0n).map((h) => h.symbol);
     const bookIncomplete = unknownCost.length > 0;
     if (unpricedByDesign.length > 0 && !notedUnpriced) {
       notedUnpriced = true; // once per run, not once per tick — this never clears
-      // Say WHY. "No price feed" was true but useless once pool pricing exists:
-      // the owner needs to know whether the pool is too thin, being pushed right
-      // now, or simply absent — those have different answers.
       const why = unpricedByDesign
-        .map((s) => `${s} (${poolRefusals.get(s) ?? "no Chainlink feed and no usable pool"})`)
+        .map((s) => `${s} (${poolRefusals.get(s) ?? "no usable market"})`)
         .join(", ");
-      console.log(`[tick] held ${why} — trading continues, equity/breaker paused while held`);
+      console.log(`[tick] held ${why} — trading continues, valued at cost while held`);
       await addEvent(
         agentId,
         "warn",
-        `held ${why} — can't be valued, so the book can't be totalled. Trading stays OPEN (you can still sell), but equity, P&L and the drawdown breaker are paused until it's out of the book`,
+        `held ${why} — can't be valued, so it's carried at what it cost. Trading stays OPEN (you can still sell), but the drawdown breaker can't see this position`,
       );
     }
     if (unpricedByDesign.length === 0) notedUnpriced = false;
 
     const positionsUsdg = positions.reduce((sum, p) => sum + p.valueUsdg, 0n);
-    // Equity is the whole book — cash, vault, multiplier-aware stock value, and
-    // quarantined holdings at cost. The cost term is what stops a scout buy from
-    // reading as an instant loss: cash left the wallet, so without it equity
-    // would drop by the full spend and book a drawdown that never happened.
-    const equityUsdg =
-      balances.cashUsdg + balances.vaultUsdg + positionsUsdg + quarantine.totalCostUsdg;
+    // Equity is the whole book — cash, token value, and quarantined holdings at
+    // cost. The cost term is what stops a scout buy from reading as an instant
+    // loss: cash left the wallet, so without it equity would drop by the full
+    // spend and book a drawdown that never happened.
+    const equityUsdg = balances.cashUsdg + positionsUsdg + quarantine.totalCostUsdg;
 
     // Reconcile LIVE cost basis against the chain. Live fills are booked from the
     // pre-trade quote (we don't parse receipts yet), so the tracked quantity can
@@ -1486,8 +1122,7 @@ async function main() {
 
     // With an unvaluable holding on the books, equity is UNKNOWN — not lower.
     // Ratcheting the HWM, accruing a performance fee or judging drawdown off a
-    // partial total would all be arithmetic pretending to be information, and
-    // the drawdown one would trip the breaker on a token we simply can't price.
+    // partial total would all be arithmetic pretending to be information.
     // Skipped entirely; strategies below still run, so the position can be sold.
     if (bookIncomplete) {
       console.log(`[account] book incomplete (${unknownCost.join(",")} unpriced AND no cost on record) — equity, HWM, fee and breaker skipped this tick`);
@@ -1506,14 +1141,12 @@ async function main() {
       // The first funded observation is COST BASIS, not profit. Seed the HWM to
       // it so the performance fee only ever accrues on gains ABOVE what was put
       // in — otherwise a fresh agent (HWM 0) books its entire initial deposit as
-      // "profit" and accrues a fee on the user's own money (e.g. 15.49 on a 154.87
-      // deposit at 10%). Persist it so a restart doesn't re-seed from 0.
+      // "profit" and accrues a fee on the user's own money. Persist it so a
+      // restart doesn't re-seed from 0.
       if (highWaterMarkUsdg === 0n && equityUsdg > 0n) {
         highWaterMarkUsdg = equityUsdg;
         await setAgentHwm(agentId, usdgNum(equityUsdg));
       }
-      // The Merry Circle discount is applied to the REAL fee here, so holders
-      // actually accrue less — the perk is in the ledger, not just the marketing.
       const accrual = accrueAboveHwm(equityUsdg, highWaterMarkUsdg, effFeeBps);
       if (accrual.profitUsdg > 0n) {
         await addFeeAccrual(agentId, {
@@ -1534,8 +1167,8 @@ async function main() {
       highWaterMarkUsdg = accrual.newHwmUsdg;
     }
     console.log(
-      `[account] ${grant.smartAccount} · eth ${formatUnits(balances.ethWei, 18)} · ` +
-        `cash ${fmt(balances.cashUsdg)} USDG · vault ${fmt(balances.vaultUsdg)} USDG · ` +
+      `[account] ${grant.wallet} · sol ${formatUnits(balances.lamports, 9)} · ` +
+        `cash ${fmt(balances.cashUsdg)} USDC · ` +
         `positions ${fmt(positionsUsdg)} USDG (${positions.map((p) => p.symbol).join(",") || "none"})`,
     );
 
@@ -1544,9 +1177,10 @@ async function main() {
     // number is not.
     if (!bookIncomplete) {
       await addEquity(agentId, {
-        ethWei: balances.ethWei,
+        // Column is still called ethWei in the schema; it carries lamports here.
+        ethWei: balances.lamports,
         cashUsdg: usdgNum(balances.cashUsdg),
-        vaultUsdg: usdgNum(balances.vaultUsdg),
+        vaultUsdg: 0,
         positionsUsdg: usdgNum(positionsUsdg),
       });
     }
@@ -1556,34 +1190,14 @@ async function main() {
         symbol: p.symbol,
         token: p.token,
         rawBalance: p.rawBalance,
-        uiMultiplier: p.uiMultiplier,
-        priceUsd: Number(p.price8) / 1e8,
+        // SPL balances carry no scaled-UI multiplier; 1.0 in the schema's fixed point.
+        uiMultiplier: 10n ** 18n,
+        priceUsd: priceToNumber(p.price),
         priceStale: p.priceStale,
         priceSource: p.priceSource,
         valueUsdg: usdgNum(p.valueUsdg),
       })),
     );
-
-    // On-chain breaker check — the contract is the authority once deployed;
-    // this read stops the worker from wasting ops the chain would refuse.
-    // Gated on breakerLive: an address with no code on the grant chain would
-    // silently fail open here (.catch → "not tripped"), which is worse than
-    // honestly reporting worker-enforced-only at arm time.
-    if (cfg.breakerAddress && active.breakerLive) {
-      const tripped = await client
-        .readContract({
-          address: cfg.breakerAddress,
-          abi: BREAKER_ABI,
-          functionName: "isTripped",
-          args: [grant.smartAccount],
-        })
-        .catch(() => false);
-      if (tripped) {
-        console.log("[breaker] ON-CHAIN BREAKER TRIPPED — no intents this tick");
-        await addEvent(agentId, "err", "on-chain drawdown breaker TRIPPED — trading halted at the wall");
-        return;
-      }
-    }
 
     const holdings = new Map<string, Holding>(
       positions.map((p) => [
@@ -1598,12 +1212,11 @@ async function main() {
     );
     const snap: Snapshot = {
       cashUsdg: balances.cashUsdg,
-      vaultUsdg: balances.vaultUsdg,
       holdings,
       prices: market.prices,
-      pausedTokens: market.pausedTokens,
-      staleFeeds: market.staleFeeds,
-      sequencerUp: market.sequencerUp,
+      pausedTokens: new Set(),
+      staleFeeds: new Set(),
+      networkUp,
       // What the wall will still accept today, so strategies size to reality
       // instead of re-proposing oversized intents every tick.
       spendHeadroomUsdg:
@@ -1613,15 +1226,15 @@ async function main() {
 
     lastEquityUsdg = equityUsdg; // for chat-triggered trades between ticks
     lastEquityKnown = !bookIncomplete;
-    lastGasWei = balances.ethWei;
-    // Fresh feed prices → the notifier's price alerts (evaluated off-tick).
+    lastLamports = balances.lamports;
+    // Fresh prices → the notifier's price alerts (evaluated off-tick).
     notifierHandle?.publishPrices(market.prices);
 
     // Discovery rides the tick as a trigger but keeps its OWN interval, so its
     // cadence is independent of how fast the owner trades. Never awaited into
     // the trading path in a way that could stall it — a data provider having a
     // bad minute must not delay a sell.
-    void runDiscovery(agentId).catch(() => {});
+    void runDiscovery(agentId, conn).catch(() => {});
 
     // Pause marker (toggled from Telegram/dashboard): keep reading state, but
     // the strategy stops proposing trades until resumed.
@@ -1639,16 +1252,39 @@ async function main() {
   }
 
   if (selftest) {
+    // Full live pipeline, minus the last step. A real Jupiter quote → build →
+    // INSPECT → on-chain simulation, then stop. Nothing is ever sent, so this is
+    // safe with an unfunded wallet (the simulation will say so, and that is a
+    // useful answer too).
     const armed = await syncGrant();
-    if (!armed || !active || !(active as ActiveAgent).executor) {
-      console.error("[selftest] needs a grant AND a bundler key (a Pimlico key in /settings, or WARDEN_BUNDLER_API_KEY / WARDEN_BUNDLER_URL)");
+    if (!armed || !active) {
+      console.error("[selftest] needs a grant — create an agent wallet in the dashboard first");
       process.exit(1);
     }
-    console.log("[selftest] sending policy-legal no-op through the full pipeline…");
-    const probe = selfTestIntent();
-    await ensureDecision(probe, "selftest", "pipeline probe (approve dust) — not a market view");
-    await processIntent(probe, 0n);
-    console.log("[selftest] done");
+    const a = active as ActiveAgent;
+    const { dryRunSwap } = await import("./executor");
+    const keypair = keypairFromGrant(a.grant);
+    console.log(`[selftest] wallet ${a.grant.wallet} — quoting 1 USDC → SOL, inspecting, simulating (nothing is sent)…`);
+    const r = await dryRunSwap({
+      keypair,
+      conn: a.conn,
+      jupiter: { apiKey: cfg.jupiterApiKey },
+      req: {
+        sellMint: CASH.USDC,
+        buyMint: CASH.WSOL,
+        sellAmountRaw: 1_000_000n,
+        slippageBps: cfg.slippageBps,
+        maxPriceImpactBps: cfg.maxPriceImpactBps,
+      },
+    });
+    console.log(`[selftest] quote ok · route ${r.quote.route.join(" → ")} · out ${r.quote.outAmount} lamports`);
+    console.log("[selftest] transaction inspection: PASSED");
+    console.log(
+      r.simulationError
+        ? `[selftest] on-chain simulation: ${r.simulationError} (expected if the wallet is unfunded)`
+        : "[selftest] on-chain simulation: PASSED",
+    );
+    console.log("[selftest] done — nothing was sent");
     process.exit(0);
   }
 
@@ -1664,13 +1300,13 @@ async function main() {
     const token = watchTokens.find((t) => t.symbol === symbol)?.address;
     if (!token) {
       const known = watchTokens.map((t) => t.symbol).join(", ");
-      return `I don't know ${symbol}. I'm watching: ${known || "nothing yet"}. Add it in /settings and re-sign at /grant if you want me trading it.`;
+      return `I don't know ${symbol}. I'm watching: ${known || "nothing yet"}. Add it in /settings if you want me trading it.`;
     }
-    const router = swapRouterFor(cfg);
+    const router = swapProgramFor(cfg);
     let intent: TradeIntent;
     if (side === "buy") {
       const raw = usdg(usdgAmount);
-      intent = { kind: "swap", target: router, sellToken: CASH.USDT as `0x${string}`, buyToken: token, sellAmountRaw: raw, notionalUsdg: raw };
+      intent = { kind: "swap", target: router, sellToken: CASH.USDC as string, buyToken: token, sellAmountRaw: raw, notionalUsdg: raw };
     } else {
       const pos = readPositionRaw(active.agentId, symbol, usdg);
       if (!pos) return `you don't hold any ${symbol}.`;
@@ -1678,14 +1314,14 @@ async function main() {
       const sellRaw = want < pos.valueUsdg ? (pos.rawBalance * want) / pos.valueUsdg : pos.rawBalance;
       const notional = want < pos.valueUsdg ? want : pos.valueUsdg;
       if (sellRaw === 0n) return `${symbol} amount rounds to zero shares.`;
-      intent = { kind: "swap", target: router, sellToken: token, buyToken: CASH.USDT as `0x${string}`, sellAmountRaw: sellRaw, notionalUsdg: notional };
+      intent = { kind: "swap", target: router, sellToken: token, buyToken: CASH.USDC as string, sellAmountRaw: sellRaw, notionalUsdg: notional };
     }
     await ensureDecision(intent, "chat", `owner asked to ${side} ${usdgAmount} USDG ${symbol} in chat`);
     await processIntent(intent, lastEquityUsdg, lastEquityKnown);
     return `🏹 submitted ${side} ${usdgAmount} USDG ${symbol} — watch /trades for the result (it still passes the policy wall).`;
   }
 
-  async function submitChatTransfer(to: `0x${string}`, usdgAmount: number): Promise<string> {
+  async function submitChatTransfer(to: string, usdgAmount: number): Promise<string> {
     if (!active) return "no agent armed — sign a grant in the dashboard first.";
     if (lastEquityUsdg === 0n) return "🐎 the band is still saddling up (first tick pending) — try again in a minute.";
     // Worker-side daily transfer budget, on top of the grant's per-trade/daily
@@ -1696,7 +1332,7 @@ async function main() {
     }
     const intent: TradeIntent = {
       kind: "transfer",
-      target: CASH.USDT as `0x${string}`,
+      target: CASH.USDC as string,
       recipient: to,
       amountUsdg: usdg(usdgAmount),
     };
@@ -1762,20 +1398,17 @@ async function main() {
       return { ok: false, reason: `no builtin and no strategies/${name} file` };
     },
     grantPerTradeUsdg: () => active?.grant.caps.perTradeUsdg,
-    grantHasTransfer: () => active?.grant.grantFeatures?.includes("transfer") ?? false,
+    grantHasTransfer: () => (active?.grant.withdrawalAddresses?.length ?? 0) > 0,
     submitTrade: submitChatTrade,
     submitTransfer: submitChatTransfer,
     onNameChange: (name) => {
       if (active) void setAgentName(active.agentId, name);
     },
     kill: () => {
-      try {
-        if (!loadGrantFile()) return { ok: false, reason: "no grant" };
-        rmSync(homePaths.grant(), { force: true });
-        return { ok: true };
-      } catch (e) {
-        return { ok: false, reason: e instanceof Error ? e.message : String(e) };
-      }
+      // ARCHIVE, never delete: grant.json holds the only copy of the wallet's
+      // secret key, so removing it outright would orphan whatever the wallet holds.
+      const r = archiveGrant();
+      return r.ok ? { ok: true } : { ok: false, reason: r.reason };
     },
   });
 
@@ -1793,20 +1426,9 @@ async function main() {
           ? Number(((highWaterMarkUsdg - lastEquityUsdg) * 10_000n) / highWaterMarkUsdg)
           : null,
       breakerBps: active ? active.limits.maxDrawdownBps : null,
-      gasWei: lastGasWei > 0n ? lastGasWei : null,
+      lamports: lastLamports > 0n ? lastLamports : null,
     }),
     getChainId: () => active?.grant.chainId ?? null,
-  });
-
-  // Stream the band's activity to its Virtuals Terminal page — landed/paper
-  // fills + the daily report. Independent loop, opt-in (virtualsEnabled), OUTBOUND
-  // + public, decoupled from Telegram. Reads the ledger read-only; can only post.
-  startVirtualsStreamer({
-    getCfg: () => resolveConfig(),
-    note: strategyNote,
-    buildStatusContext,
-    getChainId: () => active?.grant.chainId ?? null,
-    getAgentName: () => getName(),
   });
 
   console.log(

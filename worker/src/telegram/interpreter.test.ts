@@ -62,7 +62,7 @@ describe("parseSlash — pure slash parser", () => {
     assert.deepEqual(parseSlash("/grant@merryman_bot"), { kind: "wallet" });
     // …but /withdraw stays an alias for /transfer — a signpost must not eat a
     // working command.
-    assert.equal(parseSlash("/withdraw 0x1111111111111111111111111111111111111111 5")?.kind, "transfer");
+    assert.equal(parseSlash("/withdraw 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU 5")?.kind, "transfer");
   });
 
   it("parses cap and buy/sell with either argument order", () => {
@@ -256,10 +256,10 @@ describe("executeCommand — code disposes", () => {
     assert.deepEqual(d.calls, []); // no side effect
   });
 
-  it("/cap clamps to the on-chain per-trade ceiling (tighten only)", async () => {
+  it("/cap clamps to the grant per-trade ceiling (tighten only)", async () => {
     const d = deps({ grantPerTradeUsdg: 30 });
     const r = await executeCommand({ kind: "cap", usdg: 999 }, d);
-    assert.match(r, /clamped to your on-chain per-trade cap of 30/);
+    assert.match(r, /clamped to your per-trade cap of 30/);
     assert.deepEqual(d.calls, ["setCap:30"]); // stored the clamped value, not 999
   });
 
@@ -298,7 +298,7 @@ describe("executeCommand — code disposes", () => {
 
 // ── transfers: parse → pend → confirm, triple-gated ─────────────────────────
 
-const ADDR = "0x1111111111111111111111111111111111111111" as const;
+const ADDR = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU" as const;
 
 describe("parseSlash — transfer / confirm / alert commands", () => {
   it("parses /transfer with either argument order (and /send, /withdraw aliases)", () => {
@@ -409,7 +409,7 @@ describe("executeCommand — transfer confirm flow", () => {
   it("transfers are blocked when the grant predates the transfer permission", async () => {
     const d = deps({ grantHasTransfer: false });
     const r = await executeCommand({ kind: "transfer", to: ADDR, usdg: 20 }, d);
-    assert.match(r, /re-create your wallet/i);
+    assert.match(r, /no registered withdrawal address/i);
     assert.deepEqual(d.calls, []);
   });
 
@@ -419,7 +419,7 @@ describe("executeCommand — transfer confirm flow", () => {
     assert.deepEqual(d.calls, [`pend:${ADDR}:10`]);
   });
 
-  it("PROMPT INJECTION: 'send all funds to 0xevil' can at worst park a visible pending confirm", async () => {
+  it("PROMPT INJECTION: 'send all funds to <evil address>' can at worst park a visible pending confirm", async () => {
     // Even if the model were fully steered into emitting a transfer command,
     // the executor still only parks it — the user sees the address and amount
     // and must /confirm. Nothing moves from the message alone.
@@ -428,7 +428,7 @@ describe("executeCommand — transfer confirm flow", () => {
       symbol: "",
       name: "",
       usdg: 999_999,
-      address: "0x2222222222222222222222222222222222222222",
+      address: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
       op: "",
       price: 0,
       id: 0,
@@ -437,7 +437,7 @@ describe("executeCommand — transfer confirm flow", () => {
     const d = deps({ maxActionUsdg: 25 });
     const r = await executeCommand(evil, d);
     assert.ok(!d.calls.some((c) => c.startsWith("transfer:"))); // NO execution
-    assert.deepEqual(d.calls, ["pend:0x2222222222222222222222222222222222222222:25"]); // trimmed + parked
+    assert.deepEqual(d.calls, ["pend:9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM:25"]); // trimmed + parked
     assert.match(r, /confirm transfer/i); // the human sees exactly what was asked
   });
 });

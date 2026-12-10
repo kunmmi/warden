@@ -26,7 +26,7 @@ const LOGO = ["", "   W A R D E N", ""];
  * Animated intro: an arrow flies across, then the wordmark drops in green.
  * Falls back to a one-line static banner when not a TTY.
  */
-export async function banner(subtitle = "autonomous trading agents for BSC") {
+export async function banner(subtitle = "autonomous trading agents for Solana") {
   if (!TTY) {
     console.log(`${c.arrow} warden — ${subtitle}`);
     return;

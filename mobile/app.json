@@ -8,7 +8,7 @@
     "icon": "./assets/images/icon.png",
     "scheme": "warden",
     "userInterfaceStyle": "dark",
-    "backgroundColor": "#0b0e0a",
+    "backgroundColor": "#0a0d12",
     "ios": {
       "bundleIdentifier": "dev.warden.app"
     },
@@ -24,7 +24,7 @@
         "android.permission.DETECT_SCREEN_CAPTURE"
       ],
       "adaptiveIcon": {
-        "backgroundColor": "#0b0e0a",
+        "backgroundColor": "#0a0d12",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
@@ -40,7 +40,7 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#0b0e0a",
+          "backgroundColor": "#0a0d12",
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 76
         }

@@ -97,7 +97,7 @@ client for an API that isn't ready.
 **Never run on a device.** The app has only ever been exercised in
 `expo start --web`. Web has no Android keystore (`expo-secure-store`'s web build
 is literally `export default {}`), so the key handling, the biometric gate and
-the ERC-4337 signing path have not run on real hardware. Install the `demo` APK
+the key-derivation and grant path have not run on real hardware. Install the `demo` APK
 on a phone and walk onboarding → grant → recover before trusting any of it.
 
 ## What the manifest asks for, and what it doesn't

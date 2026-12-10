@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import type { MarketData } from "@/lib/market";
+import { fmtUsdPrice } from "@/lib/format";
 
 /**
  * The 5-second demo — what the dashboard looks like with an agent running.
@@ -12,9 +13,8 @@ import type { MarketData } from "@/lib/market";
  * mistaken for the honest ledger.
  */
 
-// Match the real default basket (TRADEABLE_SYMBOLS) so the demo mirrors what
-// a fresh agent actually trades on BSC.
-const DEMO_SYMBOLS = ["WBNB", "CAKE", "BTCB"] as const;
+// A few liquid registry tokens, so the demo mirrors what an agent can trade on Solana.
+const DEMO_SYMBOLS = ["SOL", "JUP", "BONK"] as const;
 const START_EQUITY = 500;
 
 interface DemoFill {
@@ -28,8 +28,8 @@ interface DemoFill {
 
 const NOTES = [
   "passed the policy wall · simulated first",
-  "quote met minimum-out · loosed",
-  "within per-trade cap · landed",
+  "quote met minimum-out · sent",
+  "within per-trade cap · filled",
   "DCA tick · basket rebalanced",
   "strategist proposed · code disposed",
 ];
@@ -87,7 +87,7 @@ export function DemoBand({ onExit }: { onExit: () => void }) {
   return (
     <div className="agent-card real active demo-card">
       <div className="demo-banner mono">
-        DEMO — simulated fills on live Chainlink prices. Nothing is real, nothing is signed,
+        DEMO — simulated fills on live market prices. Nothing is real, nothing is signed,
         nothing is stored.
       </div>
 
@@ -95,7 +95,7 @@ export function DemoBand({ onExit }: { onExit: () => void }) {
         <div className="agent-sigil">🛡</div>
         <div>
           <div className="agent-name">Warden <span className="demo-tag mono">demo</span></div>
-          <div className="agent-strategy">steady-basket · WBNB CAKE BTCB · testnet</div>
+          <div className="agent-strategy">steady-basket · SOL JUP BONK · demo</div>
         </div>
         <div className="agent-status">
           <span className="status-dot" />
@@ -104,8 +104,8 @@ export function DemoBand({ onExit }: { onExit: () => void }) {
       </div>
 
       <div className="real-balances mono">
-        <span><b>{(START_EQUITY - equity[equity.length - 1]! * 0.2).toFixed(2)}</b> USDT cash</span>
-        <span><b>{(equity[equity.length - 1]! * 0.2).toFixed(2)}</b> USDT deployed</span>
+        <span><b>{(START_EQUITY - equity[equity.length - 1]! * 0.2).toFixed(2)}</b> USDC cash</span>
+        <span><b>{(equity[equity.length - 1]! * 0.2).toFixed(2)}</b> USDC deployed</span>
         <span style={{ marginLeft: "auto" }}>
           <b style={{ color: delta >= 0 ? "var(--green)" : "var(--red)" }}>
             {delta >= 0 ? "+" : "−"}${Math.abs(delta).toFixed(2)}
@@ -118,7 +118,7 @@ export function DemoBand({ onExit }: { onExit: () => void }) {
         {positions.map((p) => (
           <span key={p.symbol} className="position">
             <b>{p.symbol}</b>
-            <span className="dim"> {p.price ? `$${p.price.toFixed(2)} live` : "px …"}</span>
+            <span className="dim"> {p.price ? `$${fmtUsdPrice(p.price)} live` : "px …"}</span>
           </span>
         ))}
       </div>
@@ -129,8 +129,8 @@ export function DemoBand({ onExit }: { onExit: () => void }) {
             <span className={f.side === "buy" ? "up" : "down"} style={{ color: f.side === "buy" ? "var(--green)" : "var(--red)" }}>
               {f.side}
             </span>{" "}
-            <b>{f.usdg.toFixed(2)} USDT</b> {f.symbol}
-            {f.price ? <span className="dim"> @ ${f.price.toFixed(2)}</span> : null}
+            <b>{f.usdg.toFixed(2)} USDC</b> {f.symbol}
+            {f.price ? <span className="dim"> @ ${fmtUsdPrice(f.price)}</span> : null}
             <span className="dim"> · {f.note}</span>
           </div>
         ))}

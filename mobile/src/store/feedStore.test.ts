@@ -23,13 +23,13 @@ const pos = (symbol: string, price: number, value: number): PositionRow => ({
   ui_multiplier: "1000000000000000000",
   price_usd: price,
   price_stale: 0,
-  price_source: "chainlink",
+  price_source: "jupiter",
   value_usdg: value,
 });
 
 const trade = (hash: string | null, status: TradeRecord["status"], at: string): TradeRecord => ({
   kind: "swap",
-  sell_token: "USDT",
+  sell_token: "USDC",
   buy_token: "QQQ",
   amount_usdg: 50,
   tx_hash: hash,
@@ -93,7 +93,7 @@ describe("ingest — position identity", () => {
     expect(feedStore.getState().positions.QQQ).not.toBe(first);
 
     const stale = feedStore.getState().positions.QQQ;
-    ingest(feed({ positions: [{ ...pos("QQQ", 500, 700), price_stale: 1, price_source: "pool" }] }));
+    ingest(feed({ positions: [{ ...pos("QQQ", 500, 700), price_stale: 1, price_source: "dexscreener" }] }));
     expect(feedStore.getState().positions.QQQ).not.toBe(stale);
   });
 

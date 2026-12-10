@@ -1,349 +1,107 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { PublicClient } from "viem";
-import { positionValueUsdg, readPositions, valuationMultiplierFor } from "./positions";
-import type { StockToken } from "../../packages/core/src/index";
+import { CASH, STOCK_TOKENS, priceFromNumber, type PriceQuote } from "../../packages/core/src/index";
+import { positionValueUsdg, readPositions } from "./positions";
+import type { AccountBalances } from "./solana";
 
-const ONE = 10n ** 18n; // 1.0 in both raw-balance (18dp) and multiplier terms
-const usd = (v: number) => BigInt(Math.round(v * 1e8)); // Chainlink 8dp
+const SOL = STOCK_TOKENS.find((t) => t.symbol === "SOL")!;
+const BONK = STOCK_TOKENS.find((t) => t.symbol === "BONK")!;
+const JUP = STOCK_TOKENS.find((t) => t.symbol === "JUP")!;
 
-describe("positionValueUsdg (ERC-8056)", () => {
-  it("values a whole share at multiplier 1.0", () => {
-    // 1 AAPL raw × 1.0 × $250 = 250 USDG (6dp)
-    const v = positionValueUsdg({ rawBalance: ONE, uiMultiplier: ONE, price8: usd(250) });
-    assert.equal(v, 250_000_000n);
+const quote = (usd: number, stale = false): PriceQuote => ({ price: priceFromNumber(usd), stale, source: "dexscreener" });
+const bal = (lamports: bigint, tokens: Record<string, bigint> = {}): AccountBalances => ({
+  lamports,
+  cashUsdg: tokens[CASH.USDC] ?? 0n,
+  tokens: new Map(Object.entries(tokens)),
+});
+
+describe("positionValueUsdg — per-token decimals", () => {
+  it("values 1 SOL (9dp) at $100 as 100 USDG", () => {
+    assert.equal(positionValueUsdg({ rawBalance: 1_000_000_000n, price: priceFromNumber(100), decimals: 9 }), 100_000_000n);
   });
 
-  it("values fractional holdings", () => {
-    // 0.5 shares × 1.0 × $100 = 50 USDG
-    const v = positionValueUsdg({ rawBalance: ONE / 2n, uiMultiplier: ONE, price8: usd(100) });
-    assert.equal(v, 50_000_000n);
+  it("values 1,000,000 BONK (5dp) at $0.0000033 as $3.30", () => {
+    const v = positionValueUsdg({ rawBalance: 100_000_000_000n, price: priceFromNumber(0.0000033), decimals: 5 });
+    assert.equal(v, 3_300_000n);
   });
 
-  it("a 2-for-1 split is NOT a crash: multiplier doubles, price halves, value unchanged", () => {
-    const before = positionValueUsdg({ rawBalance: ONE, uiMultiplier: ONE, price8: usd(500) });
-    const after = positionValueUsdg({ rawBalance: ONE, uiMultiplier: 2n * ONE, price8: usd(250) });
-    assert.equal(before, after);
-    assert.equal(after, 500_000_000n);
+  it("values a 6dp token without assuming 9 or 18", () => {
+    assert.equal(positionValueUsdg({ rawBalance: 2_500_000n, price: priceFromNumber(0.4), decimals: 6 }), 1_000_000n);
   });
 
-  it("ignoring the multiplier WOULD have looked like a 50% crash (the bug this prevents)", () => {
-    const naiveAfterSplit = positionValueUsdg({ rawBalance: ONE, uiMultiplier: ONE, price8: usd(250) });
-    assert.equal(naiveAfterSplit, 250_000_000n); // half of the true 500
+  it("a wrong decimals assumption would be off by orders of magnitude — guard it", () => {
+    const right = positionValueUsdg({ rawBalance: 1_000_000_000n, price: priceFromNumber(100), decimals: 9 });
+    const wrong = positionValueUsdg({ rawBalance: 1_000_000_000n, price: priceFromNumber(100), decimals: 6 });
+    assert.equal(wrong / right, 1000n);
   });
 
-  it("a 10% stock dividend scales value by the multiplier", () => {
-    const v = positionValueUsdg({
-      rawBalance: ONE,
-      uiMultiplier: (11n * ONE) / 10n,
-      price8: usd(100),
-    });
-    assert.equal(v, 110_000_000n);
-  });
-
-  it("zero balance is zero value", () => {
-    assert.equal(positionValueUsdg({ rawBalance: 0n, uiMultiplier: ONE, price8: usd(999) }), 0n);
-  });
-
-  it("keeps precision on realistic dust (0.0342092 QQQ @ $575.31)", () => {
-    const raw = 34_209_200_024_468_519n; // ~0.0342 in 18dp
-    const v = positionValueUsdg({ rawBalance: raw, uiMultiplier: ONE, price8: usd(575.31) });
-    // 0.034209200024468519 × 575.31 = 19.680894866… → floors to 19.680894 USDG
-    assert.equal(v, 19_680_894n);
+  it("is exactly zero for a zero balance", () => {
+    assert.equal(positionValueUsdg({ rawBalance: 0n, price: priceFromNumber(100), decimals: 9 }), 0n);
   });
 });
 
-/**
- * Stock Tokens are 18dp; a memecoin is whatever its author chose. The asset model
- * divides by 10^decimals, so assuming 18 for a 6dp coin undervalues the position
- * by a factor of a trillion — and equity feeds the drawdown breaker, so that is
- * not a display bug, it's a phantom wipeout.
- */
-describe("positionValueUsdg — decimals are not always 18", () => {
-  it("values a 6dp token correctly (USDC-style)", () => {
-    // 1 whole token at 6dp = 1_000_000 raw, at $2 → 2 USDG
-    const v = positionValueUsdg({
-      rawBalance: 1_000_000n,
-      uiMultiplier: ONE,
-      price8: usd(2),
-      decimals: 6,
-    });
-    assert.equal(v, 2_000_000n);
-  });
+describe("readPositions", () => {
+  const prices = new Map<string, PriceQuote>([["SOL", quote(100)], ["JUP", quote(0.5)]]);
 
-  it("values a 9dp token correctly", () => {
-    const v = positionValueUsdg({
-      rawBalance: 1_000_000_000n,
-      uiMultiplier: ONE,
-      price8: usd(0.5),
-      decimals: 9,
-    });
-    assert.equal(v, 500_000n); // $0.50
-  });
-
-  it("values a 0dp token correctly — no fractional units at all", () => {
-    const v = positionValueUsdg({ rawBalance: 3n, uiMultiplier: ONE, price8: usd(7), decimals: 0 });
-    assert.equal(v, 21_000_000n);
-  });
-
-  it("assuming 18 for a 6dp holding would have wiped it out (the bug this prevents)", () => {
-    const naive = positionValueUsdg({ rawBalance: 1_000_000n, uiMultiplier: ONE, price8: usd(2) });
-    assert.equal(naive, 0n, "a real $2 position reads as zero — equity craters, breaker trips");
-  });
-
-  it("omitting decimals still means 18, so every existing stock call is unchanged", () => {
-    const implicit = positionValueUsdg({ rawBalance: ONE, uiMultiplier: ONE, price8: usd(250) });
-    const explicit = positionValueUsdg({ rawBalance: ONE, uiMultiplier: ONE, price8: usd(250), decimals: 18 });
-    assert.equal(implicit, explicit);
-    assert.equal(implicit, 250_000_000n);
-  });
-});
-
-const tok = (symbol: string, address: `0x${string}`): StockToken => ({
-  symbol,
-  name: symbol,
-  address,
-  chainlinkFeed: "0x0000000000000000000000000000000000000001",
-  kind: "stock",
-});
-/** No feed configured at all — every memecoin, and any delisted feed. */
-const feedless = (symbol: string, address: `0x${string}`): StockToken => ({
-  ...tok(symbol, address),
-  chainlinkFeed: null,
-});
-const AAPL = tok("AAPL", "0x00000000000000000000000000000000000000a1");
-const TSLA = tok("TSLA", "0x00000000000000000000000000000000000000b2");
-/** A Chainlink quote — the default provenance everywhere in this file. */
-const px = (v: number, stale = false) => ({ price8: usd(v), stale, source: "chainlink" as const });
-const good = (result: unknown) => ({ status: "success" as const, result });
-const bad = () => ({ status: "failure" as const, error: new Error("revert") });
-const client = (results: unknown[]): PublicClient => ({ multicall: async () => results }) as unknown as PublicClient;
-const ACCT = "0x000000000000000000000000000000000000dEaD" as const;
-
-describe("readPositions — a held holding is never silently valued at zero", () => {
-  it("a held token with a price is valued and not flagged", async () => {
-    const prices = new Map([["AAPL", px(200)]]);
-    const r = await readPositions(client([good(5n * ONE), good(ONE)]), ACCT, [AAPL], prices);
+  it("values SOL from lamports ABOVE the fee reserve — the reserve is gas, not exposure", () => {
+    // 1.01 SOL held; 0.01 is reserved → 1.00 SOL is the position.
+    const r = readPositions({ balances: bal(1_010_000_000n), tokens: [SOL], prices, refusals: new Map() });
     assert.equal(r.positions.length, 1);
-    assert.equal(r.positions[0]?.symbol, "AAPL");
-    assert.deepEqual(r.missingPrice, []);
+    assert.equal(r.positions[0]!.rawBalance, 1_000_000_000n);
+    assert.equal(r.positions[0]!.valueUsdg, 100_000_000n);
   });
 
-  it("a HELD token whose feed price is missing goes to missingPrice (the equity-crater bug)", async () => {
-    const r = await readPositions(client([good(5n * ONE), good(ONE)]), ACCT, [AAPL], new Map());
-    assert.deepEqual(r.positions, []);
-    assert.deepEqual(r.missingPrice, ["AAPL"]);
+  it("a wallet with only the fee reserve holds no SOL position", () => {
+    const r = readPositions({ balances: bal(10_000_000n), tokens: [SOL], prices, refusals: new Map() });
+    assert.equal(r.positions.length, 0);
   });
 
-  it("a HELD token whose multiplier read reverts is flagged, not mispriced at 1.0", async () => {
-    const prices = new Map([["AAPL", px(200)]]);
-    const r = await readPositions(client([good(5n * ONE), bad()]), ACCT, [AAPL], prices);
-    assert.deepEqual(r.positions, []);
-    assert.deepEqual(r.missingPrice, ["AAPL"]);
+  it("counts already-wrapped SOL as part of the position", () => {
+    const r = readPositions({ balances: bal(10_000_000n, { [CASH.WSOL]: 500_000_000n }), tokens: [SOL], prices, refusals: new Map() });
+    assert.equal(r.positions[0]!.rawBalance, 500_000_000n);
   });
 
-  it("a zero-balance token is not held — absent from both lists (not a coverage gap)", async () => {
-    const prices = new Map([["AAPL", px(200)]]);
-    const r = await readPositions(client([good(0n), good(ONE)]), ACCT, [AAPL], prices);
-    assert.deepEqual(r.positions, []);
-    assert.deepEqual(r.missingPrice, []);
+  it("reads SPL balances from the wallet's token accounts", () => {
+    const r = readPositions({ balances: bal(0n, { [JUP.address]: 4_000_000n }), tokens: [JUP], prices, refusals: new Map() });
+    assert.equal(r.positions[0]!.valueUsdg, 2_000_000n);
   });
 
-  it("mixed: one priced holding valued, one unpriced holding flagged", async () => {
-    const prices = new Map([["AAPL", px(200)]]); // TSLA absent
-    const r = await readPositions(client([good(ONE), good(ONE), good(2n * ONE), good(ONE)]), ACCT, [AAPL, TSLA], prices);
-    assert.deepEqual(r.positions.map((p) => p.symbol), ["AAPL"]);
-    assert.deepEqual(r.missingPrice, ["TSLA"]);
+  it("cash is never a position", () => {
+    const cash = { symbol: "USDC", name: "USD Coin", address: CASH.USDC, decimals: 6 };
+    const r = readPositions({ balances: bal(0n, { [CASH.USDC]: 50_000_000n }), tokens: [cash], prices, refusals: new Map() });
+    assert.equal(r.positions.length, 0);
   });
 
-  it("stale-but-present price still values the holding (weekend prices aren't a gap)", async () => {
-    const prices = new Map([["AAPL", px(200, true)]]);
-    const r = await readPositions(client([good(5n * ONE), good(ONE)]), ACCT, [AAPL], prices);
-    assert.equal(r.positions.length, 1);
-    assert.equal(r.positions[0]?.priceStale, true);
-    assert.deepEqual(r.missingPrice, []);
-  });
-
-  it("a totally failed multicall values nothing and reports no false holdings", async () => {
-    const broken = { multicall: async () => { throw new Error("rpc down"); } } as unknown as PublicClient;
-    const r = await readPositions(broken, ACCT, [AAPL], new Map());
-    assert.deepEqual(r.positions, []);
-    assert.deepEqual(r.missingPrice, []);
-    assert.deepEqual(r.unpricedByDesign, []);
-  });
-});
-
-/**
- * A feed that FAILED is transient — hold and retry. A feed that doesn't EXIST
- * never recovers, and treating the two alike froze the tick permanently: no
- * equity, no breaker, no strategy run, and therefore no way to sell out of the
- * position. Every memecoin is in the second category, so this distinction is
- * what makes holding one survivable at all.
- */
-describe("readPositions — a missing feed is not a failed feed", () => {
-  const DOGE = feedless("DOGE", "0x00000000000000000000000000000000000000c3");
-
-  it("a held token with NO feed configured is unpricedByDesign, not missingPrice", async () => {
-    const r = await readPositions(client([good(5n * ONE), good(ONE)]), ACCT, [DOGE], new Map());
-    assert.deepEqual(r.unpricedByDesign, ["DOGE"], "permanent condition, reported as such");
-    assert.deepEqual(r.missingPrice, [], "must NOT look like a transient hiccup");
-    assert.deepEqual(r.positions, [], "still not valued — we genuinely don't know what it's worth");
-  });
-
-  it("a held token WITH a feed that didn't read stays transient", async () => {
-    const r = await readPositions(client([good(5n * ONE), good(ONE)]), ACCT, [AAPL], new Map());
-    assert.deepEqual(r.missingPrice, ["AAPL"]);
-    assert.deepEqual(r.unpricedByDesign, []);
-  });
-
-  it("separates the two when both are held at once", async () => {
-    const r = await readPositions(
-      client([good(ONE), good(ONE), good(2n * ONE), good(ONE)]),
-      ACCT,
-      [AAPL, DOGE],
-      new Map(), // neither priced
-    );
-    assert.deepEqual(r.missingPrice, ["AAPL"], "feed exists → retry");
-    assert.deepEqual(r.unpricedByDesign, ["DOGE"], "no feed → don't wait, don't freeze");
-  });
-
-  it("a feedless token that is NOT held is simply absent", async () => {
-    const r = await readPositions(client([good(0n), good(ONE)]), ACCT, [DOGE], new Map());
-    assert.deepEqual(r.unpricedByDesign, [], "nothing held, nothing to report");
-    assert.deepEqual(r.missingPrice, []);
-  });
-
-  it("a feedless token still values normally if a price IS supplied (e.g. a DEX quote)", async () => {
-    // The seam for Phase 3: once a non-Chainlink price source exists, feeding it
-    // through this same map values the position with no further changes here.
-    const prices = new Map([["DOGE", px(0.42)]]);
-    const r = await readPositions(client([good(100n * ONE), good(ONE)]), ACCT, [DOGE], prices);
-    assert.equal(r.positions.length, 1);
-    assert.equal(r.positions[0]?.symbol, "DOGE");
-    assert.deepEqual(r.unpricedByDesign, []);
-  });
-});
-
-/**
- * A memecoin is not a Stock Token. It has no uiMultiplier(), so ASKING reverts —
- * and the old code read that revert as "held but unvaluable", the transient gap
- * that halts the tick and retries forever. It also isn't necessarily 18dp.
- */
-describe("readPositions — memecoins are not ERC-8056", () => {
-  const CATE: StockToken = {
-    symbol: "CATE",
-    name: "CATE",
-    address: "0x00000000000000000000000000000000000000e4",
-    chainlinkFeed: null,
-    kind: "memecoin",
-    decimals: 18,
-  };
-  const SIXDP: StockToken = { ...CATE, symbol: "SIXDP", address: "0x00000000000000000000000000000000000000e5", decimals: 6 };
-
-  it("reads ONE call for a memecoin, not two — the multiplier is never requested", async () => {
-    // Only a balance is mocked. Under the old two-call layout this would have
-    // read the next token's balance as CATE's multiplier.
-    const prices = new Map([["CATE", px(2)]]);
-    const r = await readPositions(client([good(5n * ONE)]), ACCT, [CATE], prices);
-    assert.equal(r.positions.length, 1);
-    assert.equal(r.positions[0]?.uiMultiplier, ONE, "assumed 1.0, not read from the token");
-    assert.deepEqual(r.missingPrice, []);
-  });
-
-  it("keeps stock and memecoin call layouts straight when mixed", async () => {
-    // AAPL contributes balance + multiplier; CATE contributes balance only.
-    const prices = new Map([["AAPL", px(200)], ["CATE", px(2)]]);
-    const r = await readPositions(
-      client([good(ONE), good(ONE), good(3n * ONE)]),
-      ACCT,
-      [AAPL, CATE],
+  it("held but REFUSED by the market → unpricedByDesign (quarantine), not a data gap", () => {
+    const r = readPositions({
+      balances: bal(0n, { [BONK.address]: 1_000_000n }),
+      tokens: [BONK],
       prices,
-    );
-    assert.deepEqual(r.positions.map((p) => p.symbol), ["AAPL", "CATE"]);
-    assert.equal(r.positions[0]?.valueUsdg, 200_000_000n);
-    assert.equal(r.positions[1]?.valueUsdg, 6_000_000n, "3 CATE × $2");
-  });
-
-  it("values a 6dp memecoin off its own decimals, not 18", async () => {
-    const prices = new Map([["SIXDP", px(2)]]);
-    // 5 whole tokens at 6dp
-    const r = await readPositions(client([good(5_000_000n)]), ACCT, [SIXDP], prices);
-    assert.equal(r.positions[0]?.valueUsdg, 10_000_000n, "$10, not $0");
-    assert.equal(r.positions[0]?.decimals, 6);
-  });
-
-  it("carries the price's provenance onto the position", async () => {
-    const prices = new Map([
-      ["CATE", { price8: usd(2), stale: false, source: "pool" as const, detail: "15m TWAP" }],
-    ]);
-    const r = await readPositions(client([good(ONE)]), ACCT, [CATE], prices);
-    assert.equal(r.positions[0]?.priceSource, "pool");
-  });
-
-  it("an unpriced memecoin is still unpricedByDesign — refusing to price it must not freeze the tick", async () => {
-    const r = await readPositions(client([good(ONE)]), ACCT, [CATE], new Map());
-    assert.deepEqual(r.unpricedByDesign, ["CATE"]);
-    assert.deepEqual(r.missingPrice, [], "never the transient list — that halts trading");
-  });
-});
-
-/**
- * Chainlink quotes USD per ERC-8056 UI SHARE; a Uniswap pool quotes USD per
- * WHOLE ERC-20 TOKEN, which already reflects any split — the market repriced.
- * Multiplying a pool price by uiMultiplier therefore counts the split twice.
- */
-describe("readPositions — a pool price is per raw token, so the multiplier must not apply", () => {
-  const SPLIT = 2n * 10n ** 18n; // uiMultiplier after a 2-for-1
-
-  it("applies the multiplier to a Chainlink price", () => {
-    // 100 raw × 2.0 shares/raw × $10/share = $2,000
-    const r = positionValueUsdg({ rawBalance: 100n * ONE, uiMultiplier: SPLIT, price8: usd(10) });
-    assert.equal(r, 2_000_000_000n);
-  });
-
-  it("does NOT apply it to a pool price — the pool already repriced the raw token", async () => {
-    // Same holding, priced from a pool at $20 per RAW token = $2,000 true.
-    const prices = new Map([["AAPL", { price8: usd(20), stale: false, source: "pool" as const }]]);
-    const r = await readPositions(
-      client([good(100n * ONE), good(SPLIT)]),
-      ACCT,
-      [AAPL],
-      prices,
-    );
-    assert.equal(
-      r.positions[0]?.valueUsdg,
-      2_000_000_000n,
-      "double-counting the split would report $4,000 — a peak that never happened",
-    );
-  });
-
-  it("still REPORTS the real multiplier, it just doesn't value with it", async () => {
-    const prices = new Map([["AAPL", { price8: usd(20), stale: false, source: "pool" as const }]]);
-    const r = await readPositions(client([good(ONE), good(SPLIT)]), ACCT, [AAPL], prices);
-    assert.equal(r.positions[0]?.uiMultiplier, SPLIT, "the fact is preserved for display");
-  });
-});
-
-describe("valuationMultiplierFor — the unit each price source implies", () => {
-  const SPLIT = 2n * 10n ** 18n; // uiMultiplier after a 2-for-1
-
-  it("chainlink applies the ERC-8056 multiplier; pool and broker do not", () => {
-    assert.equal(valuationMultiplierFor("chainlink", SPLIT), SPLIT);
-    assert.equal(valuationMultiplierFor("pool", SPLIT), ONE);
-    assert.equal(valuationMultiplierFor("broker", SPLIT), ONE);
-  });
-
-  it("a broker quote after a 2-for-1 split must NOT double-count (the hazard the old ternary had)", () => {
-    // Broker share counts are already split-adjusted and the broker price is per
-    // that share. The pre-refactor code (`source === "pool" ? 1e18 : uiMultiplier`)
-    // dropped every non-pool source into the Chainlink arm — so a broker quote
-    // would have inherited the multiplier and read 2x after a split, ratcheting
-    // a phantom high-water mark and eventually tripping the breaker.
-    const value = positionValueUsdg({
-      rawBalance: ONE, // 1 share as the broker counts it
-      uiMultiplier: valuationMultiplierFor("broker", SPLIT), // SPLIT=2.0 must be ignored
-      price8: usd(250), // post-split per-share price
+      refusals: new Map([["BONK", "pool depth $4,000 is under the floor"]]),
     });
-    assert.equal(value, 250_000_000n, "$250, not the double-counted $500");
+    assert.deepEqual(r.unpricedByDesign, ["BONK"]);
+    assert.deepEqual(r.missingPrice, []);
+  });
+
+  it("held with NO price and NO refusal → missingPrice (transient), so the tick holds", () => {
+    const r = readPositions({ balances: bal(0n, { [BONK.address]: 1_000_000n }), tokens: [BONK], prices, refusals: new Map() });
+    assert.deepEqual(r.missingPrice, ["BONK"]);
+    assert.deepEqual(r.unpricedByDesign, []);
+  });
+
+  it("a total price outage is a data gap even for a token that was previously refused", () => {
+    const r = readPositions({
+      balances: bal(0n, { [BONK.address]: 1_000_000n }),
+      tokens: [BONK],
+      prices: new Map(),
+      refusals: new Map([["BONK", "stale reason"]]),
+      pricesFailed: true,
+    });
+    assert.deepEqual(r.missingPrice, ["BONK"]);
+  });
+
+  it("tokens not held are simply absent — not a coverage gap", () => {
+    const r = readPositions({ balances: bal(0n), tokens: [SOL, JUP, BONK], prices, refusals: new Map() });
+    assert.deepEqual(r, { positions: [], missingPrice: [], unpricedByDesign: [] });
   });
 });

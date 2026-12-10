@@ -17,8 +17,7 @@
     "paths": {
       "@/*": ["./src/*"],
       "@warden/core": ["../packages/core/src/index.ts"],
-      "@warden/policy": ["../worker/src/policy.ts"],
-      "@warden/recover": ["../worker/src/recover.ts"]
+      "@warden/policy": ["../worker/src/policy.ts"]
     }
   },
   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],

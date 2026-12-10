@@ -16,7 +16,7 @@ function universe(over: Partial<StrategistUniverse> = {}): StrategistUniverse {
       ["AAPL", AAPL],
       ["MSFT", MSFT],
     ]),
-    swapRouter: ROUTER,
+    swapProgram: ROUTER,
     usdg: USDG,
     maxPerActionUsdg: 50_000_000n, // 50 USDG
     maxActionsPerTick: 4,
@@ -27,12 +27,11 @@ function universe(over: Partial<StrategistUniverse> = {}): StrategistUniverse {
 function snap(over: Partial<Snapshot> = {}): Snapshot {
   return {
     cashUsdg: 100_000_000n,
-    vaultUsdg: 0n,
     holdings: new Map(),
     prices: new Map(),
     pausedTokens: new Set(),
     staleFeeds: new Set(),
-    sequencerUp: true,
+    networkUp: true,
     // Wide open by default: these fixtures predate cap-aware sizing, so the
     // headroom must not clamp them. Clamping is pinned in its own test.
     spendHeadroomUsdg: 1_000_000_000_000n,
@@ -318,7 +317,7 @@ describe("makeLlmStrategist — decision windows, not per-tick chatter", () => {
       decisionIntervalMs: 0,
       now: () => 1,
     });
-    assert.deepEqual(await s.tick(snap({ sequencerUp: false })), []);
+    assert.deepEqual(await s.tick(snap({ networkUp: false })), []);
     assert.equal(driver.calls, 0);
   });
 });

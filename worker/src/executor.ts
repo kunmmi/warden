@@ -1,194 +1,190 @@
 /**
- * Agent executor — turns an approved, simulated intent into a UserOperation
- * signed by the agent's session key. The Kernel account contract re-checks the
- * grant's policies on-chain; this code cannot exceed them even if buggy.
+ * Agent executor — signs and sends approved intents from the agent's local
+ * hot wallet.
  *
- * Needs a bundler:
- *   WARDEN_BUNDLER_URL   e.g. Pimlico/Alchemy bundler RPC for BSC chain 97/56
+ * THIS MODULE MOVES REAL FUNDS. It is only ever constructed when the owner has
+ * turned liveTradingEnabled on (worker/src/index.ts), and every swap runs the
+ * same gauntlet, in order, failing closed at each step:
  *
- * The serialized grant embeds the session private key for the TESTNET demo
- * (mirrors web/src/lib/session.ts). Production: Turnkey TEE holds the key and
- * this module signs via its API instead of deserializing a local key.
+ *   1. quote       — no route → refuse (a token with no way back is a trap)
+ *   2. impact      — price impact above the owner's ceiling → refuse
+ *   3. build       — Jupiter assembles the transaction
+ *   4. inspect     — decode it and refuse anything a swap does not need
+ *                    (verifySwapTransaction): foreign transfers, approvals,
+ *                    unknown programs, a spend larger than the quote
+ *   5. simulate    — the signed tx must execute cleanly against current state
+ *   6. send+confirm— sent once; confirmed at "confirmed" commitment
+ *
+ * The caps in policy.ts run BEFORE this module is reached. They are the wall;
+ * this is the door. See packages/core/src/wall.ts for what that wall is and is
+ * not on Solana.
  */
 
-import { http, createPublicClient, type Chain, type Hex } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
-import { createKernelAccount, createKernelAccountClient } from "@zerodev/sdk";
-import { toKernelPluginManager } from "@zerodev/sdk/accounts";
-import { KERNEL_V3_3, getEntryPoint } from "@zerodev/sdk/constants";
 import {
-  decodeParamsFromInitCode,
-  toPermissionValidator,
-  type PermissionAccountParams,
-  type Policy,
-} from "@zerodev/permissions";
+  PublicKey,
+  TransactionMessage,
+  VersionedTransaction,
+  type Connection,
+  type Keypair,
+} from "@solana/web3.js";
 import {
-  toCallPolicy,
-  toGasPolicy,
-  toRateLimitPolicy,
-  toSignatureCallerPolicy,
-  toSudoPolicy,
-  toTimestampPolicy,
-} from "@zerodev/permissions/policies";
-import { toECDSASigner } from "@zerodev/permissions/signers";
-import { WALL_POLICY_FLAG } from "../../packages/core/src/index";
-import { userOpGasConfig } from "./gas";
+  createAssociatedTokenAccountIdempotentInstruction,
+  createTransferCheckedInstruction,
+  getAssociatedTokenAddressSync,
+} from "@solana/spl-token";
+import { CASH, CASH_DECIMALS, type Address } from "../../packages/core/src/index";
+import {
+  buildSwap,
+  getQuote,
+  verifySwapTransaction,
+  type JupiterOpts,
+  type JupiterQuote,
+} from "./venues/jupiter";
 
-export interface Call {
-  to: `0x${string}`;
-  value: bigint;
-  data: Hex;
-}
-
-export interface AgentExecutor {
-  /** Counterfactual smart-account address (deploys itself on first op). */
-  address: `0x${string}`;
-  /** Send a batch of calls as one UserOperation; resolves to the tx hash. */
-  execute(calls: Call[]): Promise<`0x${string}`>;
-}
-
-/**
- * Same {policyType -> to*Policy()} switch @zerodev/permissions' own
- * deserializePermissionAccount.ts uses internally (as `createPolicyFromParams`)
- * — duplicated here because that function isn't part of the package's public
- * API (see the WHY comment on deserializePermissionAccountWithWallFlag below
- * for why we can't just call the real deserializePermissionAccount instead).
- */
-async function createPolicyFromParams(policy: Policy) {
-  switch (policy.policyParams.type) {
-    case "call":
-      return await toCallPolicy(policy.policyParams);
-    case "gas":
-      return await toGasPolicy(policy.policyParams);
-    case "rate-limit":
-      return await toRateLimitPolicy(policy.policyParams);
-    case "signature-caller":
-      return await toSignatureCallerPolicy(policy.policyParams);
-    case "sudo":
-      return await toSudoPolicy(policy.policyParams);
-    case "timestamp":
-      return await toTimestampPolicy(policy.policyParams);
-    default:
-      throw new Error(`unsupported policy type in serialized grant: ${(policy.policyParams as { type: string }).type}`);
+export class NoRouteError extends Error {
+  constructor(sell: string, buy: string) {
+    super(`no Jupiter route ${sell} → ${buy}`);
   }
 }
 
-/**
- * A from-scratch reimplementation of @zerodev/permissions' own
- * deserializePermissionAccount — because that function has a real bug (as of
- * @zerodev/permissions@5.6.3, still latest as of 2026-08-07, confirmed by
- * reading its source directly in node_modules) that makes it incompatible
- * with WALL_POLICY_FLAG.
- *
- * THE BUG: toPermissionValidator's `flag` parameter is baked directly into
- * the `enableData` bytes it builds (`concat([flag, signer.signerContractAddress,
- * signer.getSignerData()])` in toPermissionValidator.ts) — those bytes are
- * what the account's stored `enableSignature` was originally computed over,
- * at grant-signing time in web/src/lib/session.ts, where `flag:
- * WALL_POLICY_FLAG` is passed explicitly (see wall.ts's WALL_POLICY_FLAG doc
- * comment for why: closing the ERC-1271 signature hole). But
- * deserializePermissionAccount.ts calls toPermissionValidator WITHOUT a
- * `flag` argument at all — and PermissionData (the serialized-params type)
- * has no `flag` field to read one back from either. So on deserialize, `flag`
- * silently falls back to toPermissionValidator's own default
- * (PolicyFlags.FOR_ALL_VALIDATION) — different bytes, different on-chain
- * digest, and the stored enableSignature (signed against the ORIGINAL bytes)
- * no longer recovers to the owner's address. The account's Kernel contract
- * then reverts with `EnableNotApproved()` on the very first UserOp — this
- * was caught live, on BSC testnet, via `--selftest`, not in a unit test.
- *
- * THE FIX: everything below is deserializePermissionAccount's own logic,
- * copied faithfully, with exactly one addition — `flag: WALL_POLICY_FLAG` on
- * the toPermissionValidator call. If a future @zerodev/permissions release
- * adds a `flag` passthrough to its own deserializePermissionAccount, this
- * whole function should be deleted in favor of that.
- */
-export async function deserializePermissionAccountWithWallFlag(
-  client: Parameters<typeof createKernelAccount>[0],
-  entryPoint: ReturnType<typeof getEntryPoint>,
-  serializedGrant: string,
-) {
-  const json = new TextDecoder().decode(Buffer.from(serializedGrant, "base64"));
-  const params = JSON.parse(json) as PermissionAccountParams;
-  if (!params.privateKey) throw new Error("serialized grant has no session private key");
-
-  const signer = await toECDSASigner({ signer: privateKeyToAccount(params.privateKey) });
-  const policies = await Promise.all((params.permissionParams.policies ?? []).map(createPolicyFromParams));
-
-  const permissionPlugin = await toPermissionValidator(client, {
-    signer,
-    policies,
-    entryPoint,
-    kernelVersion: KERNEL_V3_3,
-    permissionId: params.permissionParams.permissionId,
-    flag: WALL_POLICY_FLAG, // the fix — see the WHY comment above
-  });
-
-  const { index, validatorInitData, useMetaFactory } = decodeParamsFromInitCode(
-    params.accountParams.initCode,
-    KERNEL_V3_3,
-  );
-
-  const kernelPluginManager = await toKernelPluginManager(client, {
-    regular: permissionPlugin,
-    pluginEnableSignature: params.isPreInstalled ? undefined : params.enableSignature,
-    validatorInitData,
-    action: params.action,
-    entryPoint,
-    kernelVersion: KERNEL_V3_3,
-    isPreInstalled: params.isPreInstalled,
-    ...params.validityData,
-  });
-
-  return createKernelAccount(client, {
-    entryPoint,
-    kernelVersion: KERNEL_V3_3,
-    plugins: kernelPluginManager,
-    index,
-    address: params.accountParams.accountAddress,
-    useMetaFactory,
-    eip7702Auth: params.eip7702Auth,
-  });
+export interface SwapRequest {
+  sellMint: Address;
+  buyMint: Address;
+  sellAmountRaw: bigint;
+  slippageBps: number;
+  /** Refuse when the quote's price impact is worse than this. */
+  maxPriceImpactBps: number;
+  priorityFeeMicroLamports?: number;
 }
 
-export async function createAgentExecutor(opts: {
-  chain: Chain;
-  serializedGrant: string;
-  bundlerUrl: string;
-  /** RPC override (settings rpcMainnet/rpcTestnet) — falls back to the chain default. */
-  rpcUrl?: string;
-}): Promise<AgentExecutor> {
-  const publicClient = createPublicClient({ chain: opts.chain, transport: http(opts.rpcUrl) });
-  const entryPoint = getEntryPoint("0.7");
+export interface SwapOutcome {
+  signature: string;
+  quote: JupiterQuote;
+}
 
-  const account = await deserializePermissionAccountWithWallFlag(
-    publicClient,
-    entryPoint,
-    opts.serializedGrant,
-  );
+export interface AgentExecutor {
+  address: Address;
+  swap(req: SwapRequest): Promise<SwapOutcome>;
+  /** Send USDC to `to`. The caller must already have passed the withdrawal allowlist. */
+  transferCash(to: Address, amountRaw: bigint): Promise<string>;
+}
 
-  const client = createKernelAccountClient({
-    account,
-    chain: opts.chain,
-    bundlerTransport: http(opts.bundlerUrl),
-    // Without this the SDK calls the ZeroDev-only `zd_getUserOperationGasPrice`,
-    // which Pimlico/Alchemy/self-hosted bundlers reject — see worker/src/gas.ts.
-    userOperation: userOpGasConfig(publicClient, opts.bundlerUrl),
-  });
+/**
+ * Simulate, then send ONCE, then wait for confirmation. Exported so the exact
+ * send path can be exercised on devnet (worker/src/sim-devnet.ts) with a plain
+ * transfer, where real transactions cost nothing.
+ *
+ * Never retries a send: re-sending the same signed transaction is idempotent, but
+ * building and sending a NEW one after an ambiguous failure could double-spend.
+ */
+export async function sendAndConfirmTx(
+  conn: Pick<Connection, "simulateTransaction" | "sendRawTransaction" | "confirmTransaction" | "getLatestBlockhash">,
+  tx: VersionedTransaction,
+  lastValidBlockHeight: number,
+): Promise<string> {
+  const sim = await conn.simulateTransaction(tx, { commitment: "confirmed", sigVerify: false });
+  if (sim.value.err) {
+    const tail = (sim.value.logs ?? []).slice(-3).join(" | ");
+    throw new Error(`simulation failed: ${JSON.stringify(sim.value.err)} ${tail}`);
+  }
+  const signature = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true, maxRetries: 3 });
+  const blockhash = tx.message.recentBlockhash;
+  const lastValid = lastValidBlockHeight || (await conn.getLatestBlockhash("confirmed")).lastValidBlockHeight;
+  const conf = await conn.confirmTransaction({ signature, blockhash, lastValidBlockHeight: lastValid }, "confirmed");
+  if (conf.value.err) throw new Error(`transaction ${signature} failed on-chain: ${JSON.stringify(conf.value.err)}`);
+  return signature;
+}
+
+export function createAgentExecutor(args: {
+  keypair: Keypair;
+  conn: Connection;
+  jupiter?: JupiterOpts;
+}): AgentExecutor {
+  const { keypair, conn } = args;
+  const wallet = keypair.publicKey.toBase58();
+  const sendAndConfirm = (tx: VersionedTransaction, lastValidBlockHeight: number) =>
+    sendAndConfirmTx(conn, tx, lastValidBlockHeight);
 
   return {
-    address: account.address,
-    async execute(calls: Call[]) {
-      const userOpHash = await client.sendUserOperation({
-        callData: await account.encodeCalls(calls),
-      });
-      const receipt = await client.waitForUserOperationReceipt({ hash: userOpHash });
-      if (!receipt.success) {
-        // Surface the on-chain revert reason when the bundler provides one.
-        const reason = (receipt as { reason?: string }).reason;
-        throw new Error(`reverted on-chain${reason ? `: ${reason}` : ""} (${userOpHash})`);
+    address: wallet,
+
+    async swap(req) {
+      const quote = await getQuote(
+        { inputMint: req.sellMint, outputMint: req.buyMint, amount: req.sellAmountRaw, slippageBps: req.slippageBps },
+        args.jupiter,
+      );
+      if (!quote) throw new NoRouteError(req.sellMint, req.buyMint);
+      if (quote.inAmount !== req.sellAmountRaw) {
+        throw new Error(`quote is for ${quote.inAmount}, not the ${req.sellAmountRaw} approved`);
       }
-      return receipt.receipt.transactionHash;
+      if (quote.priceImpactBps > req.maxPriceImpactBps) {
+        throw new Error(`price impact ${quote.priceImpactBps}bps exceeds the ${req.maxPriceImpactBps}bps ceiling`);
+      }
+
+      const built = await buildSwap(quote, wallet, { priorityFeeMicroLamports: req.priorityFeeMicroLamports }, args.jupiter);
+      const tx = await verifySwapTransaction(built.transaction, conn, {
+        wallet,
+        // Selling SOL is the only case where native lamports legitimately leave
+        // via a System transfer (they are wrapped into a temporary wSOL account).
+        solSpendLamports: req.sellMint === CASH.WSOL ? quote.inAmount : 0n,
+        quotedInAmount: quote.inAmount,
+      });
+      tx.sign([keypair]);
+      const signature = await sendAndConfirm(tx, built.lastValidBlockHeight);
+      return { signature, quote };
+    },
+
+    async transferCash(to, amountRaw) {
+      if (amountRaw <= 0n) throw new Error("transfer amount must be positive");
+      const dest = new PublicKey(to);
+      const mint = new PublicKey(CASH.USDC);
+      const fromAta = getAssociatedTokenAddressSync(mint, keypair.publicKey);
+      const toAta = getAssociatedTokenAddressSync(mint, dest, true);
+      const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
+      const msg = new TransactionMessage({
+        payerKey: keypair.publicKey,
+        recentBlockhash: blockhash,
+        instructions: [
+          // Idempotent: creates the recipient's USDC account if missing, no-op otherwise.
+          createAssociatedTokenAccountIdempotentInstruction(keypair.publicKey, toAta, dest, mint),
+          createTransferCheckedInstruction(fromAta, mint, toAta, keypair.publicKey, amountRaw, CASH_DECIMALS),
+        ],
+      }).compileToV0Message();
+      const tx = new VersionedTransaction(msg);
+      tx.sign([keypair]);
+      return sendAndConfirm(tx, lastValidBlockHeight);
     },
   };
+}
+
+
+/**
+ * The live pipeline up to — and NOT including — the send. A real quote, a real
+ * built transaction, the full inspection, and an on-chain simulation; then it
+ * stops. Used by `--selftest` so the whole path can be exercised against an
+ * unfunded wallet with zero risk. Nothing here can move funds: the transaction
+ * is signed locally only to satisfy the simulator and is then discarded.
+ */
+export async function dryRunSwap(args: {
+  keypair: Keypair;
+  conn: Connection;
+  jupiter?: JupiterOpts;
+  req: SwapRequest;
+}): Promise<{ quote: JupiterQuote; simulationError: string | null }> {
+  const { keypair, conn, req } = args;
+  const wallet = keypair.publicKey.toBase58();
+  const quote = await getQuote(
+    { inputMint: req.sellMint, outputMint: req.buyMint, amount: req.sellAmountRaw, slippageBps: req.slippageBps },
+    args.jupiter,
+  );
+  if (!quote) throw new NoRouteError(req.sellMint, req.buyMint);
+  const built = await buildSwap(quote, wallet, { priorityFeeMicroLamports: req.priorityFeeMicroLamports }, args.jupiter);
+  const tx = await verifySwapTransaction(built.transaction, conn, {
+    wallet,
+    solSpendLamports: req.sellMint === CASH.WSOL ? quote.inAmount : 0n,
+    quotedInAmount: quote.inAmount,
+  });
+  tx.sign([keypair]);
+  const sim = await conn.simulateTransaction(tx, { commitment: "confirmed", sigVerify: false });
+  return { quote, simulationError: sim.value.err ? JSON.stringify(sim.value.err) : null };
 }

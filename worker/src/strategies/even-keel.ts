@@ -13,13 +13,13 @@ import type { Snapshot } from "./types";
 
 export interface EvenKeelLeg {
   symbol: string;
-  token: `0x${string}`;
+  token: string;
 }
 
 export interface EvenKeelConfig {
   legs: EvenKeelLeg[];
-  swapRouter: `0x${string}`;
-  usdg: `0x${string}`;
+  swapProgram: string;
+  usdg: string;
   /** Max USDG moved per leg per tick — keeps rebalancing gentle. */
   maxTradeUsdg: bigint;
   /** Tolerance band (bps of target) before a leg is trimmed/topped. */
@@ -31,10 +31,10 @@ export interface EvenKeelConfig {
 const clamp = (v: bigint, hi: bigint) => (v > hi ? hi : v);
 
 export function evenKeelTick(cfg: EvenKeelConfig, snap: Snapshot): TradeIntent[] {
-  if (!snap.sequencerUp) return [];
+  if (!snap.networkUp) return [];
 
   const tradable = cfg.legs.filter(
-    (l) => !snap.pausedTokens.has(l.token.toLowerCase()) && !snap.staleFeeds.has(l.symbol),
+    (l) => !snap.pausedTokens.has(l.token) && !snap.staleFeeds.has(l.symbol),
   );
   if (tradable.length === 0) return [];
 
@@ -49,7 +49,7 @@ export function evenKeelTick(cfg: EvenKeelConfig, snap: Snapshot): TradeIntent[]
     if (per <= 0n) return [];
     return tradable.map((l) => ({
       kind: "swap",
-      target: cfg.swapRouter,
+      target: cfg.swapProgram,
       sellToken: cfg.usdg,
       buyToken: l.token,
       sellAmountRaw: clamp(per, cfg.maxTradeUsdg),
@@ -74,7 +74,7 @@ export function evenKeelTick(cfg: EvenKeelConfig, snap: Snapshot): TradeIntent[]
       if (sellRaw <= 0n) continue;
       intents.push({
         kind: "swap",
-        target: cfg.swapRouter,
+        target: cfg.swapProgram,
         sellToken: l.token,
         buyToken: cfg.usdg,
         sellAmountRaw: sellRaw,
@@ -87,7 +87,7 @@ export function evenKeelTick(cfg: EvenKeelConfig, snap: Snapshot): TradeIntent[]
       cashLeft -= buyUsdg;
       intents.push({
         kind: "swap",
-        target: cfg.swapRouter,
+        target: cfg.swapProgram,
         sellToken: cfg.usdg,
         buyToken: l.token,
         sellAmountRaw: buyUsdg,

@@ -25,7 +25,8 @@ export default function TokenPage() {
 
         <h2>What it is</h2>
         <p>
-          $WARDEN is a plain, fixed-supply BEP-20 token on BNB Smart Chain. The entire supply is minted
+          $WARDEN is a plain, fixed-supply BEP-20 token on BNB Smart Chain (BNB Chain). The warden
+          agent itself trades on Solana, and $WARDEN is not a Solana token. The entire supply is minted
           once, at deploy, to the deployer — after that there is no mint function, no owner, no fee on
           transfer, no blacklist, no pause. Anyone can read the full contract source themselves; there
           is nothing else in it to describe.
@@ -41,8 +42,8 @@ export default function TokenPage() {
 
         <h2>The token, on-chain</h2>
         <p>
-          $WARDEN lives on BNB Smart Chain — the same chain the agents trade on. Verify it yourself,
-          not on our word:
+          $WARDEN lives on BNB Smart Chain, not on Solana — you don&apos;t need it, or any BNB, to
+          run warden. Verify it yourself, not on our word:
         </p>
         <div style={{ margin: "16px 0 8px" }}>
           <TokenCA />

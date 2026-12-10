@@ -31,7 +31,7 @@ export const BUILTIN_STRATEGIES = ["steady-basket", "weekend-gap", "llm-strategi
 export type BuiltinStrategyName = (typeof BUILTIN_STRATEGIES)[number];
 
 export interface StrategyBuildOpts {
-  swapRouter: `0x${string}`;
+  swapProgram: string;
   usdg6: (v: number) => bigint;
   basketSymbols: string[];
   /**
@@ -59,10 +59,10 @@ export interface StrategyBuildOpts {
    * a fixture should get.
    */
   trench?: {
-    usdgToken: `0x${string}`;
+    usdgToken: string;
     candidates: () => readonly Candidate[];
     open: () => readonly OpenPosition[];
-    liquidityOf: (token: `0x${string}`) => number | null;
+    liquidityOf: (token: string) => number | null;
   };
 }
 
@@ -88,23 +88,21 @@ export function tokensForSymbols(symbols: readonly string[]): StockToken[] {
  */
 export function watchTokensFor(
   basketSymbols: readonly string[],
-  customTokens: readonly { symbol: string; address: `0x${string}`; decimals: number }[],
+  customTokens: readonly { symbol: string; address: string; decimals: number }[],
 ): StockToken[] {
   const basket = tokensForSymbols(basketSymbols);
   const takenSymbols = new Set(STOCK_TOKENS.map((t) => t.symbol.toUpperCase()));
-  const takenAddresses = new Set(basket.map((t) => t.address.toLowerCase()));
+  const takenAddresses = new Set(basket.map((t) => t.address));
   const extras: StockToken[] = [];
   for (const c of customTokens) {
     if (takenSymbols.has(c.symbol.toUpperCase())) continue;
-    if (takenAddresses.has(c.address.toLowerCase())) continue;
+    if (takenAddresses.has(c.address)) continue;
     takenSymbols.add(c.symbol.toUpperCase());
-    takenAddresses.add(c.address.toLowerCase());
+    takenAddresses.add(c.address);
     extras.push({
       symbol: c.symbol,
       name: c.symbol,
       address: c.address,
-      chainlinkFeed: null,
-      kind: "memecoin",
       decimals: c.decimals,
     });
   }
@@ -154,8 +152,8 @@ export function buildStrategy(name: string, opts: StrategyBuildOpts): Strategy {
       driver,
       universe: {
         legs: new Map(legsFor(opts.basketSymbols).map((l) => [l.symbol, l.token])),
-        swapRouter: opts.swapRouter,
-        usdg: CASH.USDT as `0x${string}`,
+        swapProgram: opts.swapProgram,
+        usdg: CASH.USDC as string,
         maxPerActionUsdg: opts.usdg6(opts.llm.maxActionUsdg),
         maxActionsPerTick: 4,
       },
@@ -172,8 +170,8 @@ export function buildStrategy(name: string, opts: StrategyBuildOpts): Strategy {
     const t = opts.trench;
     return makeTrencher({
       cfg: TRENCHER_DEFAULTS,
-      swapRouter: opts.swapRouter,
-      usdgToken: t?.usdgToken ?? (CASH.USDT as `0x${string}`),
+      swapProgram: opts.swapProgram,
+      usdgToken: t?.usdgToken ?? (CASH.USDC as string),
       candidates: t?.candidates ?? (() => []),
       open: t?.open ?? (() => []),
       liquidityOf: t?.liquidityOf ?? (() => null),
@@ -184,16 +182,16 @@ export function buildStrategy(name: string, opts: StrategyBuildOpts): Strategy {
     const cfg: WeekendGapConfig = {
       legs: legsFor(opts.basketSymbols),
       enterBudgetUsdg: opts.usdg6(opts.gapEnterBudgetUsdg),
-      swapRouter: opts.swapRouter,
-      usdg: CASH.USDT as `0x${string}`,
+      swapProgram: opts.swapProgram,
+      usdg: CASH.USDC as string,
     };
     return { name, tick: (snap) => weekendGapTick(cfg, snap) };
   }
   if (name === "even-keel") {
     const cfg: EvenKeelConfig = {
       legs: legsFor(opts.basketSymbols).map((l) => ({ symbol: l.symbol, token: l.token })),
-      swapRouter: opts.swapRouter,
-      usdg: CASH.USDT as `0x${string}`,
+      swapProgram: opts.swapProgram,
+      usdg: CASH.USDC as string,
       maxTradeUsdg: opts.usdg6(opts.buyPerTickUsdg),
       bandBps: 500, // rebalance a leg once it's ~5% off equal weight
       seedBudgetUsdg: opts.usdg6(opts.buyPerTickUsdg),
@@ -203,8 +201,8 @@ export function buildStrategy(name: string, opts: StrategyBuildOpts): Strategy {
   if (name === "dip-hunter") {
     const cfg: DipHunterConfig = {
       legs: legsFor(opts.basketSymbols).map((l) => ({ symbol: l.symbol, token: l.token })),
-      swapRouter: opts.swapRouter,
-      usdg: CASH.USDT as `0x${string}`,
+      swapProgram: opts.swapProgram,
+      usdg: CASH.USDC as string,
       buyPerTickUsdg: opts.usdg6(opts.buyPerTickUsdg),
       minDipBps: 150, // buy once a token is ~1.5% below its rolling high
     };
@@ -214,11 +212,8 @@ export function buildStrategy(name: string, opts: StrategyBuildOpts): Strategy {
     legs: legsFor(opts.basketSymbols),
     buyPerTickUsdg: opts.usdg6(opts.buyPerTickUsdg),
     idleFloorUsdg: opts.usdg6(opts.idleFloorUsdg),
-    swapRouter: opts.swapRouter,
-    // No `vault`: no BSC Morpho (or equivalent) deployment is verified, and
-    // the wall grants no vault permission — see steady-basket.ts's header
-    // comment and D008 in docs/DECISIONS.md. Idle cash just accumulates.
-    usdg: CASH.USDT as `0x${string}`,
+    swapProgram: opts.swapProgram,
+    usdg: CASH.USDC as string,
   };
   return { name: "steady-basket", tick: (snap) => steadyBasketTick(cfg, snap) };
 }

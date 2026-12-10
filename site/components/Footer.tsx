@@ -14,7 +14,7 @@ export function Footer() {
               <Logo size={20} />
               <span>warden</span>
             </Link>
-            <p>Trading agents you never have to trust. Non-custodial on-chain trading: your keys, your caps, your machine.</p>
+            <p>Trading agents you never have to trust. Non-custodial Solana trading: your key, your caps, your machine.</p>
           </div>
 
           <div className="foot-col">

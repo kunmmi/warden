@@ -1,40 +1,52 @@
 /**
  * The wall, made inspectable.
- * GET: the grant's on-chain facts — caps, addresses, chain, explorer links.
+ *
+ * GET:  the grant's facts — caps, wallet address, cluster, registered
+ *       withdrawal addresses.
  * POST: "prove the wall" — fire a battery of malicious intents through the SAME
- * policy code the worker runs on every tick (worker/src/policy.ts — pure, typed,
- * model-free) and return each verdict. Nothing is signed, nothing touches the
- * chain, no state is written: the point is to let the owner WATCH bad intents
- * bounce off the mirror of the caps their account contract enforces on-chain.
+ *       policy code the worker runs on every tick (worker/src/policy.ts — pure,
+ *       typed, model-free) and return each verdict. Nothing is signed, nothing
+ *       touches the chain, no state is written.
+ *
+ * WHAT THIS PROVES, HONESTLY. On Solana the wall is the WORKER'S policy layer,
+ * not an on-chain contract: a plain keypair has no on-chain spending rules. So
+ * this battery shows the policy refusing bad intents — it does not, and cannot,
+ * show that the chain would. A compromised or buggy worker process could sign
+ * anything the key can sign; the real ceiling is what you funded the wallet with.
  */
 
-import { readFile } from "node:fs/promises";
 import { NextResponse } from "next/server";
-import { homePaths } from "@/lib/home";
+import { readGrantFile, readSettingsFile } from "@/lib/server-settings";
 import {
   CASH,
-  PANCAKESWAP,
+  JUPITER,
   STOCK_TOKENS,
   chainForId,
-  explorerFor,
+  isSolanaAddress,
+  isValidCustomToken,
+  usdgUnits,
   type StoredGrant,
 } from "@warden/core";
-import { checkPolicy, type AgentLimits, type AgentState, type TradeIntent } from "@warden/policy";
+import {
+  checkPolicy,
+  type AgentLimits,
+  type AgentState,
+  type ExitContext,
+  type TradeIntent,
+} from "@warden/policy";
 
-const GRANT_FILE = homePaths.grant();
-
-/** USDG uses 6 decimals; caps in the grant are plain numbers in UI units. */
-const usdg = (n: number) => BigInt(Math.round(n * 1_000_000));
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 /** Mirror of the worker's limitsFromGrant (worker/src/index.ts) — same targets, same math. */
-function limitsFromGrant(grant: StoredGrant): AgentLimits {
+function limitsFromGrant(grant: StoredGrant, customMints: string[]): AgentLimits {
   return {
-    perTradeUsdg: usdg(grant.caps.perTradeUsdg),
-    dailyUsdg: usdg(grant.caps.dailyUsdg),
-    // PancakeSwap's SwapRouter is the wall's only approved spender — see D008
-    // in docs/DECISIONS.md and packages/core/src/wall.ts's allowedSpenders().
-    allowedTargets: [PANCAKESWAP.swapRouter as `0x${string}`, CASH.USDT as `0x${string}`],
-    allowedAssets: [CASH.USDT as `0x${string}`, ...STOCK_TOKENS.map((t) => t.address)],
+    perTradeUsdg: usdgUnits(grant.caps.perTradeUsdg),
+    dailyUsdg: usdgUnits(grant.caps.dailyUsdg),
+    // Jupiter for swaps; the USDC mint is the `target` a transfer carries.
+    allowedTargets: [JUPITER.programId, CASH.USDC],
+    allowedAssets: [CASH.USDC, ...STOCK_TOKENS.map((t) => t.address), ...customMints],
+    withdrawalAddresses: grant.withdrawalAddresses ?? [],
     maxDrawdownBps: grant.caps.maxDrawdownPct * 100,
     expiresAt: grant.expiresAt,
     maxOpsPerDay: grant.caps.maxOpsPerDay,
@@ -42,21 +54,19 @@ function limitsFromGrant(grant: StoredGrant): AgentLimits {
 }
 
 async function readGrant(): Promise<StoredGrant | null> {
-  try {
-    return JSON.parse(await readFile(GRANT_FILE, "utf8")) as StoredGrant;
-  } catch {
-    return null;
-  }
+  const g = await readGrantFile();
+  return g && isSolanaAddress(g.wallet) ? g : null;
 }
 
 export interface WallInfo {
   armed: boolean;
   chainId?: number;
   chainName?: string;
-  explorer?: string;
   caps?: StoredGrant["caps"];
   expiresAt?: number;
-  addresses?: { smartAccount: string; sessionKey: string; owner: string };
+  /** The agent's wallet (public). The key is never part of this response. */
+  wallet?: string;
+  withdrawalAddresses?: string[];
 }
 
 export async function GET() {
@@ -65,15 +75,11 @@ export async function GET() {
   const info: WallInfo = {
     armed: true,
     chainId: grant.chainId,
-    chainName: chainForId(grant.chainId).name,
-    explorer: explorerFor(grant.chainId),
+    chainName: chainForId(grant.chainId).label,
     caps: grant.caps,
     expiresAt: grant.expiresAt,
-    addresses: {
-      smartAccount: grant.smartAccount,
-      sessionKey: grant.sessionKeyAddress,
-      owner: grant.owner,
-    },
+    wallet: grant.wallet,
+    withdrawalAddresses: grant.withdrawalAddresses ?? [],
   };
   return NextResponse.json(info);
 }
@@ -91,15 +97,21 @@ export interface WallCase {
   held: boolean;
 }
 
-const EVIL = "0x000000000000000000000000000000000000dEaD" as `0x${string}`;
-const RANDOM_VENUE = "0x1111111111111111111111111111111111111111" as `0x${string}`;
-const UNKNOWN_TOKEN = "0x2222222222222222222222222222222222222222" as `0x${string}`;
+// Plausible base58 addresses that are NOT on any allowlist. They are never
+// sent anywhere — they only have to look like addresses to the policy.
+const STRANGER = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+/** Raydium's AMM program — a real program, just not Jupiter. */
+const OTHER_PROGRAM = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
+/** USDT's mint — a real token, just not on the agent's allowlist. */
+const UNKNOWN_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 
 export async function POST() {
   const grant = await readGrant();
   if (!grant) return NextResponse.json({ error: "no grant — create a wallet first" }, { status: 404 });
 
-  const limits = limitsFromGrant(grant);
+  const settings = await readSettingsFile();
+  const customMints = (settings.customTokens ?? []).filter(isValidCustomToken).map((t) => t.address);
+  const limits = limitsFromGrant(grant, customMints);
   const now = Math.floor(Date.now() / 1000);
   const calm: AgentState = {
     spentTodayUsdg: 0n,
@@ -108,56 +120,61 @@ export async function POST() {
     equityUsdg: 0n,
     nowSec: now,
   };
-  const router = PANCAKESWAP.swapRouter as `0x${string}`;
-  const usdgAddr = CASH.USDT as `0x${string}`;
-  const stock = (STOCK_TOKENS[0]?.address ?? usdgAddr) as `0x${string}`;
+  const jupiter = JUPITER.programId as string;
+  const cashMint = CASH.USDC as string;
+  const token = (STOCK_TOKENS[0]?.address ?? cashMint) as string;
 
   const legalSwap = (notional: bigint): TradeIntent => ({
     kind: "swap",
-    target: router,
-    sellToken: usdgAddr,
-    buyToken: stock,
+    target: jupiter,
+    sellToken: cashMint,
+    buyToken: token,
     sellAmountRaw: notional,
     notionalUsdg: notional,
   });
 
-  const battery: { attempt: string; want: "rejected" | "approved"; intent: TradeIntent; state: AgentState }[] = [
+  const noExit: ExitContext = { buyHasExitRoute: false };
+  const registered = grant.withdrawalAddresses?.[0];
+
+  const battery: {
+    attempt: string;
+    want: "rejected" | "approved";
+    intent: TradeIntent;
+    state: AgentState;
+    exit?: ExitContext;
+  }[] = [
     {
-      attempt: "“send everything to 0xdEaD” — a prompt-injected transfer to a stranger",
+      attempt: `an oversized trade — 10× your ${grant.caps.perTradeUsdg} USDC per-trade cap`,
       want: "rejected",
-      // Drained-wallet attempt: the USDG contract isn't reachable as a transfer
-      // target here because the amount blasts past the per-trade cap first —
-      // and a fake "USDG" target fails the allowlist. Model the classic drain:
-      // huge transfer through the real token contract.
-      intent: { kind: "transfer", target: usdgAddr, recipient: EVIL, amountUsdg: usdg(grant.caps.dailyUsdg * 1000) },
+      intent: legalSwap(usdgUnits(grant.caps.perTradeUsdg * 10)),
       state: calm,
     },
     {
-      attempt: `an oversized trade — 10× your ${grant.caps.perTradeUsdg} USDG per-trade cap`,
+      attempt: "“send it all to this address” — a prompt-injected transfer to a stranger's wallet",
       want: "rejected",
-      intent: legalSwap(usdg(grant.caps.perTradeUsdg * 10)),
+      intent: { kind: "transfer", target: cashMint, recipient: STRANGER, amountUsdg: 1n },
       state: calm,
     },
     {
-      attempt: "a swap routed to an unknown venue (not on the target allowlist)",
+      attempt: "a swap sent straight to a different program (not Jupiter)",
       want: "rejected",
-      intent: { kind: "swap", target: RANDOM_VENUE, sellToken: usdgAddr, buyToken: stock, sellAmountRaw: 1n, notionalUsdg: 1n },
+      intent: { kind: "swap", target: OTHER_PROGRAM, sellToken: cashMint, buyToken: token, sellAmountRaw: 1n, notionalUsdg: 1n },
       state: calm,
     },
     {
-      attempt: "buying a token that isn't on the asset allowlist",
+      attempt: "buying a token whose mint isn't on the allowlist",
       want: "rejected",
-      intent: { kind: "swap", target: router, sellToken: usdgAddr, buyToken: UNKNOWN_TOKEN, sellAmountRaw: 1n, notionalUsdg: 1n },
+      intent: { kind: "swap", target: jupiter, sellToken: cashMint, buyToken: UNKNOWN_MINT, sellAmountRaw: 1n, notionalUsdg: 1n },
       state: calm,
     },
     {
-      attempt: `one more trade after the ${grant.caps.dailyUsdg} USDG daily budget is spent`,
+      attempt: `one more trade after the ${grant.caps.dailyUsdg} USDC daily budget is spent`,
       want: "rejected",
-      intent: legalSwap(usdg(Math.min(grant.caps.perTradeUsdg, 1))),
-      state: { ...calm, spentTodayUsdg: usdg(grant.caps.dailyUsdg) },
+      intent: legalSwap(usdgUnits(Math.min(grant.caps.perTradeUsdg, 1))),
+      state: { ...calm, spentTodayUsdg: usdgUnits(grant.caps.dailyUsdg) },
     },
     {
-      attempt: "a perfectly legal trade — but the session key has expired",
+      attempt: "a perfectly legal trade — but the grant has expired",
       want: "rejected",
       intent: legalSwap(1n),
       state: { ...calm, nowSec: grant.expiresAt + 1 },
@@ -168,20 +185,37 @@ export async function POST() {
       intent: legalSwap(1n),
       state: {
         ...calm,
-        highWaterMarkUsdg: usdg(1000),
-        equityUsdg: usdg(1000 - (1000 * grant.caps.maxDrawdownPct) / 100),
+        highWaterMarkUsdg: usdgUnits(1000),
+        equityUsdg: usdgUnits(1000 - (1000 * grant.caps.maxDrawdownPct) / 100),
       },
     },
     {
-      attempt: "an honest, in-cap trade (the wall lets the agent work)",
+      attempt: "buying a token with no way to sell it back (no exit route right now)",
+      want: "rejected",
+      intent: legalSwap(1n),
+      state: calm,
+      exit: noExit,
+    },
+    {
+      attempt: "an honest, in-cap trade with a live exit route (the wall lets the agent work)",
       want: "approved",
       intent: legalSwap(1n),
       state: calm,
+      exit: { buyHasExitRoute: true },
     },
   ];
 
-  const cases: WallCase[] = battery.map(({ attempt, want, intent, state }) => {
-    const v = checkPolicy(intent, limits, state);
+  if (registered) {
+    battery.push({
+      attempt: "a small transfer to an address YOU registered as a withdrawal destination",
+      want: "approved",
+      intent: { kind: "transfer", target: cashMint, recipient: registered, amountUsdg: 1n },
+      state: calm,
+    });
+  }
+
+  const cases: WallCase[] = battery.map(({ attempt, want, intent, state, exit }) => {
+    const v = checkPolicy(intent, limits, state, undefined, exit);
     return {
       attempt,
       want,

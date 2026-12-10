@@ -1,10 +1,9 @@
 /**
- * Paper trading — the full merrymen loop with zero funds.
+ * Paper trading — the full loop with zero funds.
  *
- * When the account can't sign (no bundler key), approved intents are FILLED
- * here instead of stubbed: at the live on-chain oracle price (the same
- * Chainlink feeds Robinhood publishes for every stock token), minus the
- * configured slippage as honest friction. Fills land in the real ledger as
+ * Unless live trading is switched on, approved intents are FILLED here instead
+ * of sent: at the live market price (DexScreener, cross-checked against
+ * Jupiter), minus the configured slippage as honest friction. Fills land in the real ledger as
  * status "paper" trades, the book lives in SQLite, and everything downstream
  * — equity curve, positions, pings, digests, chat trades — works unchanged.
  *
@@ -23,7 +22,7 @@ export interface PaperBook {
 
 export interface PaperPosition {
   symbol: string;
-  token: `0x${string}`;
+  token: string;
   /**
    * SPLIT-INVARIANT shares — the paper equivalent of a raw ERC-20 balance.
    *
@@ -43,7 +42,7 @@ export interface PaperPosition {
   shares: number;
 }
 
-/** ERC-8056's 1.0, as a float for the paper book's arithmetic. */
+/** 1.0 as a float — the paper book carries no scaled-UI multiplier on Solana. */
 const MULTIPLIER_ONE = 1;
 
 /** What `shares` is worth in tradeable units at the live multiplier. */
@@ -55,7 +54,7 @@ export function paperUiShares(shares: number, multiplier: number): number {
 export interface PaperFillDetail {
   side: "buy" | "sell";
   symbol: string;
-  token: `0x${string}`;
+  token: string;
   /** Whole shares filled (paper carries no multiplier, so 1 share = 1e18 raw). */
   shares: number;
   priceUsd: number;
@@ -86,16 +85,16 @@ export function applyPaperIntent(
   book: PaperBook,
   positions: PaperPosition[],
   opts: {
-    priceUsdOf: (token: `0x${string}`) => { priceUsd: number; stale: boolean } | null;
-    symbolOf: (token: `0x${string}`) => string | null;
+    priceUsdOf: (token: string) => { priceUsd: number; stale: boolean } | null;
+    symbolOf: (token: string) => string | null;
     /**
      * Live ERC-8056 multiplier as a plain ratio (1.0 = unsplit). Omitted or
      * null means "couldn't read it", and a stock fill is then REFUSED rather
      * than assumed to be 1.0 — guessing here books the wrong share count
      * permanently, and the position outlives the guess.
      */
-    multiplierOf?: (token: `0x${string}`) => number | null;
-    usdgAddress: `0x${string}`;
+    multiplierOf?: (token: string) => number | null;
+    usdgAddress: string;
     slippageBps: number;
     notionalUsdg: number;
   },
@@ -105,18 +104,6 @@ export function applyPaperIntent(
   const slip = opts.slippageBps / 10_000;
   const n = opts.notionalUsdg;
 
-  if (intent.kind === "vault-deposit") {
-    if (n > next.cashUsdg) return { ok: false, reason: "paper cash short of the deposit", book, positions };
-    next.cashUsdg = round6(next.cashUsdg - n);
-    next.vaultUsdg = round6(next.vaultUsdg + n);
-    return { ok: true, book: next, positions: pos, receipt: `paper: ${n} USDG → vault` };
-  }
-  if (intent.kind === "vault-withdraw") {
-    const amt = Math.min(n, next.vaultUsdg);
-    next.vaultUsdg = round6(next.vaultUsdg - amt);
-    next.cashUsdg = round6(next.cashUsdg + amt);
-    return { ok: true, book: next, positions: pos, receipt: `paper: ${amt} USDG ← vault` };
-  }
   if (intent.kind === "transfer") {
     if (n > next.cashUsdg) return { ok: false, reason: "paper cash short of the transfer", book, positions };
     next.cashUsdg = round6(next.cashUsdg - n);
@@ -124,14 +111,13 @@ export function applyPaperIntent(
   }
 
   // ── swap ──────────────────────────────────────────────────────────────
-  if (intent.kind !== "swap") return { ok: false, reason: `unsupported paper intent ${intent.kind}`, book, positions };
   // The selftest no-op (USDG→USDG) fills as a zero-move success.
-  if (intent.sellToken.toLowerCase() === intent.buyToken.toLowerCase()) {
+  if (intent.sellToken === intent.buyToken) {
     return { ok: true, book: next, positions: pos, receipt: "paper: pipeline no-op" };
   }
-  const usdgAddr = opts.usdgAddress.toLowerCase();
-  const sellIsUsdg = intent.sellToken.toLowerCase() === usdgAddr;
-  const buyIsUsdg = intent.buyToken.toLowerCase() === usdgAddr;
+  const usdgAddr = opts.usdgAddress;
+  const sellIsUsdg = intent.sellToken === usdgAddr;
+  const buyIsUsdg = intent.buyToken === usdgAddr;
   // Only USDG-paired swaps are modelled: the cash leg is what debits/credits the
   // book and carries the cost basis. A stock→stock swap has no cash leg, and the
   // old code silently treated it as a SELL of the sell-token — banking cash and
@@ -140,7 +126,7 @@ export function applyPaperIntent(
     return { ok: false, reason: "paper models USDG-paired swaps only (no cash leg here)", book, positions };
   }
   const buyingStock = sellIsUsdg;
-  const stockToken = (buyingStock ? intent.buyToken : intent.sellToken) as `0x${string}`;
+  const stockToken = (buyingStock ? intent.buyToken : intent.sellToken) as string;
   const px = opts.priceUsdOf(stockToken);
   const symbol = opts.symbolOf(stockToken);
   if (!px || !symbol || px.priceUsd <= 0) {
@@ -155,7 +141,7 @@ export function applyPaperIntent(
   // now is wrong for as long as the position is held.
   const mul = opts.multiplierOf ? opts.multiplierOf(stockToken) : MULTIPLIER_ONE;
   if (mul === null || !Number.isFinite(mul) || mul <= 0) {
-    return { ok: false, reason: `no ERC-8056 multiplier for ${symbol} — paper fill refused`, book, positions };
+    return { ok: false, reason: `no share multiplier for ${symbol} — paper fill refused`, book, positions };
   }
 
   if (buyingStock) {
@@ -207,8 +193,8 @@ export function applyPaperIntent(
 export function paperEquityUsdg(
   book: PaperBook,
   positions: PaperPosition[],
-  priceUsdOf: (token: `0x${string}`) => { priceUsd: number; stale: boolean } | null,
-  multiplierOf?: (token: `0x${string}`) => number | null,
+  priceUsdOf: (token: string) => { priceUsd: number; stale: boolean } | null,
+  multiplierOf?: (token: string) => number | null,
 ): number {
   const posValue = positions.reduce((sum, p) => {
     const px = priceUsdOf(p.token);

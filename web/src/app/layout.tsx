@@ -14,9 +14,9 @@ const hanken = Hanken_Grotesk({
 const jbmono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-jbmono", display: "swap" });
 
 export const metadata: Metadata = {
-  title: "warden — autonomous trading agents for BSC",
+  title: "warden — autonomous trading agents for Solana",
   description:
-    "Deploy autonomous trading agents that work BSC 24/7 — inside hard on-chain permission walls you set and can see.",
+    "Deploy autonomous trading agents that work Solana 24/7 — inside spending caps you set and can see, on a wallet you fund with only what you can afford to lose.",
   manifest: "/manifest.webmanifest",
   applicationName: "warden",
   icons: {
@@ -36,7 +36,7 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: "#0d1512",
+  themeColor: "#0a0d12",
   // `viewport-fit=cover` lets the layout reach under the notch; the CSS then
   // pays that back with safe-area padding, which is why both halves are needed.
   viewportFit: "cover",

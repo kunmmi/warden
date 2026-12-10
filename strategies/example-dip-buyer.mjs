@@ -9,34 +9,33 @@
  * You never execute anything:
  *
  *   your intents → shape validation → policy wall (per-trade cap, daily cap,
- *   ops cap, drawdown breaker, allowlists) → quote simulation → the on-chain
- *   session-key wall. Your code cannot exceed the caps the user signed.
+ *   ops cap, drawdown breaker, allowlists) → paper fill, or (live only) quote →
+ *   transaction inspection → simulation → sign. The caps are enforced by
+ *   warden's worker, NOT on-chain: a strategy file is plain Node code that can
+ *   read ~/.warden/grant.json, so only run strategies you have read.
  *
  * No imports needed — `ctx` injects the verified registry:
- *   ctx.tokenBySymbol.CAKE         token address by symbol
- *   ctx.CASH.USDT                  the cash leg (BSC USDT, 18dp)
- *   ctx.PANCAKESWAP.swapRouter     the wall's one approved router
- *   ctx.usdg(25)                   25 → 25_000_000n (a fixed 6dp figure the policy caps use)
- *
- * There is no vault leg (vault-deposit/vault-withdraw always gets refused —
- * no BSC yield vault is wired into the wall) and no second router — see
- * docs/DECISIONS.md D008.
+ *   ctx.tokenBySymbol.SOL          token mint by symbol (base58, case-sensitive)
+ *   ctx.CASH.USDC                  the cash leg (Circle USDC, 6 decimals)
+ *   ctx.JUPITER.programId          the policy's one approved swap target
+ *   ctx.usdg(25)                   25 → 25_000_000n (a 6dp dollar figure)
  *
  * snapshot fields:
- *   cashUsdg, vaultUsdg            bigint, fixed 6dp figures (vaultUsdg is always 0 on BSC today)
- *   holdings                       Map<symbol, { token, rawBalance(18dp), valueUsdg(6dp), priceStale }>
- *   prices                         Map<symbol, { price8(8dp USD), stale }>
- *   pausedTokens, staleFeeds       Set — stale is EXPECTED nights/weekends (24/5 feeds, 24/7 tokens)
- *   sequencerUp                    boolean — respect it
+ *   cashUsdg                       bigint, USDC at 6dp
+ *   holdings                       Map<symbol, { token, rawBalance(token's own decimals), valueUsdg(6dp), priceStale }>
+ *   prices                         Map<symbol, { price(12dp USD), stale, source }>
+ *   pausedTokens, staleFeeds       Set — tokens/symbols to leave alone
+ *   networkUp                      boolean — false when the RPC/price feed is unhealthy; stand down
+ *   spendHeadroomUsdg              bigint — what's left of today's cap; size to it
+ *   perTradeCapUsdg                bigint — the ceiling for a single swap
  *
  * Edits hot-reload on the next tick. A thrown error or malformed intent just
- * skips the tick with the reason in the activity feed — you can't crash the
- * worker, and you can't exceed the wall.
+ * skips the tick with the reason in the activity feed.
  */
 
-const WATCHED = "CAKE"; // pick any symbol in TRADEABLE_SYMBOLS (packages/core/src/tokens.ts)
+const WATCHED = "SOL"; // pick any symbol in TRADEABLE_SYMBOLS (packages/core/src/tokens.ts)
 const DIP_BPS = 200n; // buy 2% under the slow reference price
-const state = { referencePrice8: 0n }; // survives between ticks (not restarts)
+const state = { referencePrice: 0n }; // survives between ticks (not restarts)
 
 export default {
   name: "example-dip-buyer",
@@ -47,39 +46,40 @@ export default {
    * @returns {Array}      intents; [] = do nothing this tick
    */
   tick(snap, ctx) {
-    if (!snap.sequencerUp) return [];
+    if (!snap.networkUp) return [];
 
     const token = ctx.tokenBySymbol[WATCHED];
-    if (!token || snap.pausedTokens.has(token.toLowerCase())) return [];
+    if (!token || snap.pausedTokens.has(token)) return []; // mints are case-sensitive: no toLowerCase()
 
     const price = snap.prices.get(WATCHED);
     if (!price || price.stale) return []; // no fresh reference → no opinion
 
     // Slow EMA-ish reference: 95% old, 5% new.
-    state.referencePrice8 =
-      state.referencePrice8 === 0n
-        ? price.price8
-        : (state.referencePrice8 * 95n + price.price8 * 5n) / 100n;
+    state.referencePrice =
+      state.referencePrice === 0n
+        ? price.price
+        : (state.referencePrice * 95n + price.price * 5n) / 100n;
 
-    const clip = ctx.usdg(10); // 10 USDT per buy
-    const dipLine = (state.referencePrice8 * (10000n - DIP_BPS)) / 10000n;
-    if (price.price8 >= dipLine) return []; // not a dip
+    const clip = ctx.usdg(10); // 10 USDC per buy
+    if (clip > snap.perTradeCapUsdg || clip > snap.spendHeadroomUsdg) return []; // the wall would refuse it anyway
+    const dipLine = (state.referencePrice * (10000n - DIP_BPS)) / 10000n;
+    if (price.price >= dipLine) return []; // not a dip
     if (snap.cashUsdg < clip) return []; // can't afford the clip
 
     return [
       {
         kind: "swap",
-        target: ctx.PANCAKESWAP.swapRouter,
-        sellToken: ctx.CASH.USDT, // buying: sell USDT…
-        buyToken: token, // …for the stock token
-        sellAmountRaw: clip, // raw units of sellToken (USDT = 18dp on BSC)
+        target: ctx.JUPITER.programId,
+        sellToken: ctx.CASH.USDC, // buying: sell USDC…
+        buyToken: token, // …for the token
+        sellAmountRaw: clip, // raw units of sellToken (USDC = 6dp)
         notionalUsdg: clip, // what the policy caps judge
       },
     ];
 
     // Other intents you can return:
-    //   sell everything:  { kind: "swap", target: ctx.PANCAKESWAP.swapRouter,
-    //                       sellToken: token, buyToken: ctx.CASH.USDT,
+    //   sell everything:  { kind: "swap", target: ctx.JUPITER.programId,
+    //                       sellToken: token, buyToken: ctx.CASH.USDC,
     //                       sellAmountRaw: snap.holdings.get(WATCHED).rawBalance,
     //                       notionalUsdg: snap.holdings.get(WATCHED).valueUsdg }
     // tick may be async (return a Promise) if you fetch external signals.

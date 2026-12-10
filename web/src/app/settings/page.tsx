@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { LogoMark } from "@/components/Logo";
-import { WARDEN_GATEWAY_ORIGIN, isValidCustomToken, uncoveredBasketSymbols, type CustomToken, type StoredGrant } from "@warden/core";
+import { WARDEN_GATEWAY_ORIGIN, isValidCustomToken, type CustomToken } from "@warden/core";
+import { LIVE_CONFIRM_PHRASE } from "@/lib/live-confirm";
 import type { SettingsView } from "@/app/api/settings/route";
 import type { TelegramStatus } from "@/app/api/telegram/route";
 
@@ -44,7 +45,9 @@ export default function SettingsPage() {
   const [tgControl, setTgControl] = useState<boolean | null>(null);
   const [tgTransfer, setTgTransfer] = useState<boolean | null>(null);
   const [tgNotify, setTgNotify] = useState<boolean | null>(null);
-  const [virtualsEnabled, setVirtualsEnabled] = useState<boolean | null>(null);
+  // The master live-trading switch. Turning it ON needs a typed confirmation.
+  const [liveEnabled, setLiveEnabled] = useState<boolean | null>(null);
+  const [liveConfirmText, setLiveConfirmText] = useState("");
   // Scout mode is a boolean, so it can't ride the string `draft`.
   const [scoutEnabled, setScoutEnabled] = useState<boolean | null>(null);
   const [discoveryEnabled, setDiscoveryEnabled] = useState<boolean | null>(null);
@@ -61,11 +64,8 @@ export default function SettingsPage() {
   // Owner-added tokens (memecoins). A list of objects, so it can't ride `draft`
   // either. null = untouched this session; the server value stands.
   const [tokens, setTokens] = useState<CustomToken[] | null>(null);
-  const [newToken, setNewToken] = useState({ symbol: "", address: "", decimals: "18" });
+  const [newToken, setNewToken] = useState({ symbol: "", address: "", decimals: "6" });
   const [tokenError, setTokenError] = useState<string | null>(null);
-  // The grant the browser holds, so the basket can say which symbols this
-  // signature can actually get back out of. null = none stored yet.
-  const [storedGrant, setStoredGrant] = useState<StoredGrant | null>(null);
 
   const loadTelegram = () =>
     fetch("/api/telegram")
@@ -74,12 +74,6 @@ export default function SettingsPage() {
       .catch(() => {});
 
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem("warden.grant.v1");
-      if (raw) setStoredGrant(JSON.parse(raw) as StoredGrant);
-    } catch {
-      /* no grant, or unreadable — the basket just won't annotate */
-    }
     void (async () => {
       try {
         const res = await fetch("/api/settings");
@@ -100,7 +94,7 @@ export default function SettingsPage() {
     return stored === undefined || stored === null ? "" : String(stored);
   };
 
-  // URL fields (bundler/RPC) come back REDACTED from GET because they can embed
+  // URL fields (RPC) come back REDACTED from GET because they can embed
   // an API key. Render them empty (type-to-replace) with the redacted saved value
   // as the placeholder, so the masked value is never in an editable input.
   const urlPlaceholder = (k: keyof SettingsView["values"], fallback: string): string => {
@@ -123,21 +117,21 @@ export default function SettingsPage() {
       decimals: Number(newToken.decimals),
     };
     if (!isValidCustomToken(candidate)) {
-      setTokenError("needs a short symbol, a full 0x… address (42 chars) and whole-number decimals");
+      setTokenError("needs a short symbol, a base58 mint address (32–44 characters, case-sensitive) and whole-number decimals (0–18)");
       return;
     }
     const current = tokens ?? (view?.values.customTokens as CustomToken[] | undefined) ?? [];
-    if (current.some((t) => t.address.toLowerCase() === candidate.address.toLowerCase())) {
-      setTokenError(`${candidate.address.slice(0, 10)}… is already in the list`);
+    if (current.some((t) => t.address === candidate.address)) {
+      setTokenError(`${candidate.address.slice(0, 8)}… is already in the list`);
       return;
     }
     setTokens([...current, candidate]);
-    setNewToken({ symbol: "", address: "", decimals: "18" });
+    setNewToken({ symbol: "", address: "", decimals: "6" });
   }
 
   function removeToken(address: string) {
     const current = tokens ?? (view?.values.customTokens as CustomToken[] | undefined) ?? [];
-    setTokens(current.filter((t) => t.address.toLowerCase() !== address.toLowerCase()));
+    setTokens(current.filter((t) => t.address !== address));
   }
 
   async function save() {
@@ -150,7 +144,11 @@ export default function SettingsPage() {
     if (tgControl !== null) body.telegramControlEnabled = tgControl;
     if (tgTransfer !== null) body.telegramTransferEnabled = tgTransfer;
     if (tgNotify !== null) body.telegramNotifyEnabled = tgNotify;
-    if (virtualsEnabled !== null) body.virtualsEnabled = virtualsEnabled;
+    if (liveEnabled !== null) {
+      body.liveTradingEnabled = liveEnabled;
+      // The server checks this phrase too — turning live ON without it is refused.
+      if (liveEnabled) body.liveTradingConfirm = liveConfirmText;
+    }
     if (scoutEnabled !== null) body.scoutEnabled = scoutEnabled;
     if (discoveryEnabled !== null) body.discoveryEnabled = discoveryEnabled;
     if (allowlist !== null) body.telegramAllowlist = allowlist;
@@ -180,7 +178,8 @@ export default function SettingsPage() {
       setTgControl(null);
       setTgTransfer(null);
       setTgNotify(null);
-      setVirtualsEnabled(null);
+      setLiveEnabled(null);
+      setLiveConfirmText("");
       setScoutEnabled(null);
       setDiscoveryEnabled(null);
       setAllowlist(null);
@@ -213,9 +212,6 @@ export default function SettingsPage() {
   const activeSymbols = symbols ?? view.values.basketSymbols ?? d.basketSymbols;
   const activeTokens =
     tokens ?? ((view.values.customTokens as CustomToken[] | undefined) ?? []);
-  // Read the grant straight from localStorage — this page has no other handle on
-  // it, and what matters is the signature the browser actually holds.
-  const unsellable = uncoveredBasketSymbols(activeSymbols, storedGrant);
   const secretPlaceholder = (s: { set: boolean; hint: string | null }) =>
     s.set ? `saved ····${s.hint ?? ""} — type to replace` : "not set";
 
@@ -235,7 +231,11 @@ export default function SettingsPage() {
   const tgControlVal = tgControl ?? view.values.telegramControlEnabled ?? d.telegramControlEnabled;
   const tgTransferVal = tgTransfer ?? view.values.telegramTransferEnabled ?? d.telegramTransferEnabled;
   const tgNotifyVal = tgNotify ?? view.values.telegramNotifyEnabled ?? d.telegramNotifyEnabled;
-  const virtualsEnabledVal = virtualsEnabled ?? view.values.virtualsEnabled ?? d.virtualsEnabled;
+  const liveStored = view.values.liveTradingEnabled ?? d.liveTradingEnabled;
+  const liveVal = liveEnabled ?? liveStored;
+  // Turning it ON (a change from what is saved) needs the typed phrase before Save is allowed.
+  const liveTurningOn = liveVal && !liveStored;
+  const liveConfirmOk = !liveTurningOn || liveConfirmText.trim() === LIVE_CONFIRM_PHRASE;
   const scoutEnabledVal = scoutEnabled ?? view.values.scoutEnabled ?? d.scoutEnabled;
   const discoveryEnabledVal = discoveryEnabled ?? view.values.discoveryEnabled ?? d.discoveryEnabled;
   const allowlistVal = allowlist ?? view.values.telegramAllowlist ?? [];
@@ -355,25 +355,25 @@ export default function SettingsPage() {
               />
             </Field>
             <Field
-              label="Pimlico API key"
-              action={{ href: "https://dashboard.pimlico.io", label: "Get a free key" }}
-              hint="The key needed to trade live on mainnet. Tap “Get a free key” → API Keys, paste it here — we build the bundler URL for your wallet's chain automatically. Leave it blank on a testnet wallet: a key can't enable trades there (no venues, balances read 0) and it switches off the paper book. Blank = practice mode: the agent simulates every trade but never signs."
+              label="Jupiter API key (optional)"
+              action={{ href: "https://portal.jup.ag", label: "get a key" }}
+              hint="Jupiter's swap API works without a key at a lower rate limit; a free key from portal.jup.ag raises it. Never needed to paper trade. Stays on your machine."
             >
               <input
                 type="password"
-                placeholder={secretPlaceholder(view.bundlerApiKey)}
-                value={draft.bundlerApiKey ?? ""}
-                onChange={set("bundlerApiKey")}
+                placeholder={secretPlaceholder(view.jupiterApiKey)}
+                value={draft.jupiterApiKey ?? ""}
+                onChange={set("jupiterApiKey")}
               />
-              {view.bundlerApiKey.set && (
-                <button type="button" className="btn-kill settings-clear" onClick={() => setDraft((x) => ({ ...x, bundlerApiKey: "" }))}>
+              {view.jupiterApiKey.set && (
+                <button type="button" className="btn-kill settings-clear" onClick={() => setDraft((x) => ({ ...x, jupiterApiKey: "" }))}>
                   clear
                 </button>
               )}
             </Field>
             <Field
               label="strategy"
-              hint="steady-basket = DCA + vault sweep · weekend-gap = trade the close→open gap · llm-strategist = Claude proposes, policy disposes · trencher = enters newly launched tokens on chain-read signals and exits on a stop, a target, or liquidity leaving (PAPER MODE ONLY for now). Your own bots from strategies/ appear below the line."
+              hint="steady-basket = DCA across the basket · weekend-gap = trade the weekend gap · llm-strategist = the model proposes, policy disposes · trencher = enters newly launched tokens that pass a risk filter and exits on a stop, a target, or liquidity leaving (PAPER MODE ONLY for now). Your own bots from strategies/ appear below the line."
             >
               <select value={v("strategy") || d.strategy} onChange={set("strategy")}>
                 {view.strategies.builtin.map((s) => (
@@ -391,10 +391,57 @@ export default function SettingsPage() {
             </Field>
           </div>
 
+          {/* ── LIVE TRADING — the master switch ───────────────────────────
+              OFF by default, never turned on by software, and turning it on is
+              a typed confirmation, checked again on the server. The wording is
+              deliberately blunt: caps here are software, not chain rules. */}
+          <div className="settings-section mono">live trading</div>
+          <div className="pc-danger" style={{ borderColor: "var(--red)" }}>
+            🔴 <b>Live trading signs real swaps with real money.</b> With this ON, the worker uses your
+            agent&apos;s key to trade the SOL and USDC in its wallet through Jupiter. warden&apos;s caps
+            (per trade, per day, breaker) are enforced by <b>software on this machine, not by the
+            blockchain</b> — a bug, a bad model output or a compromised machine could spend
+            everything in the wallet. <b>The amount you fund the wallet with is the most it can
+            lose.</b> It only ever takes effect for a <b>mainnet</b> wallet; devnet agents stay on
+            paper. Leave it OFF to keep paper trading.
+          </div>
+          <div className="grant-fields settings-grid">
+            <label className="field settings-field">
+              <span className="field-label">enable live trading</span>
+              <span className="field-input">
+                <input
+                  type="checkbox"
+                  checked={liveVal}
+                  onChange={(e) => {
+                    setLiveEnabled(e.target.checked);
+                    setLiveConfirmText("");
+                  }}
+                  style={{ width: "auto" }}
+                />
+                <span className="field-unit" style={liveVal ? { color: "var(--red)" } : undefined}>
+                  {liveVal ? (liveStored ? "ON — real funds can move" : "will turn ON when you save") : "OFF — paper only, nothing is ever signed"}
+                </span>
+              </span>
+              <span className="field-hint">The master switch. Off by default; only you can turn it on.</span>
+            </label>
+            {liveTurningOn && (
+              <Field label="type to confirm" hint={<>Type exactly <b>{LIVE_CONFIRM_PHRASE}</b> to allow saving. Saving is blocked until it matches.</>}>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={LIVE_CONFIRM_PHRASE}
+                  value={liveConfirmText}
+                  onChange={(e) => setLiveConfirmText(e.target.value)}
+                />
+              </Field>
+            )}
+          </div>
+
           {view.strategies.custom.includes(v("strategy") || d.strategy) && (
             <div className="pc-danger">
               ⚠️ <b>Custom strategies run with full access to this machine</b> — same as any program
-              you&apos;d install, not a sandboxed trading script. The on-chain wall still caps what it can
+              you&apos;d install, not a sandboxed trading script. warden&apos;s policy layer still caps what it can
               trade, but nothing stops the file itself from reading files, making network calls, or
               anything else this account can do. Only run one you wrote yourself or fully trust the
               author of.
@@ -422,29 +469,17 @@ export default function SettingsPage() {
               ? "select at least one symbol (empty falls back to the default basket)"
               : `trading ${activeSymbols.join(" · ")}`}
           </div>
-          {/* Selecting a symbol the signed key can't sell used to mean buying a
-              position with no exit. The buy is refused now, but say why here —
-              at the moment of choosing — rather than in the event feed later. */}
-          {unsellable.length > 0 && (
-            <div className="grant-note err">
-              Your agent&apos;s key can&apos;t sell <b>{unsellable.join(", ")}</b>, so it won&apos;t
-              buy {unsellable.length === 1 ? "it" : "them"} either — a position with no way out is
-              worse than a missed trade. Re-sign at <Link href="/grant">/grant</Link> to include{" "}
-              {unsellable.length === 1 ? "it" : "them"} (free, same wallet, same funds).
-            </div>
-          )}
-
           {/* ── OWNER-ADDED TOKENS (memecoins) ─────────────────────────────
-              Deliberately separate from the basket: those are issuer-backed
-              stocks with Chainlink feeds, these are whatever the owner pastes.
-              Adding one here does NOT make it tradable — the tradable list is
-              sealed into the signed key — so the /grant re-sign is spelled out
-              rather than left to be discovered as a reverted trade. */}
-          <div className="settings-subtle mono">your own tokens · memecoins &amp; anything else on BSC</div>
+              Deliberately separate from the basket: the registry is curated,
+              these are whatever the owner pastes. Adding one makes it SELECTABLE
+              for the basket — nothing more. It must still clear the depth and
+              price guards below, and a buy needs a live exit route. No re-signing
+              or new grant is needed: the allowlist follows these settings. */}
+          <div className="settings-subtle mono">your own tokens · memecoins &amp; any other SPL token</div>
           {activeTokens.length > 0 && (
             <div className="token-list">
               {activeTokens.map((t) => (
-                <div key={t.address.toLowerCase()} className="token-row mono">
+                <div key={t.address} className="token-row mono">
                   <b>{t.symbol}</b>
                   <span className="token-addr">{t.address}</span>
                   <span className="token-dec">{t.decimals}dp</span>
@@ -463,14 +498,14 @@ export default function SettingsPage() {
                 onChange={(e) => setNewToken((n) => ({ ...n, symbol: e.target.value }))}
               />
             </Field>
-            <Field label="contract address">
+            <Field label="mint address" hint="base58, case-sensitive — paste it exactly">
               <input
                 value={newToken.address}
-                placeholder="0x…"
+                placeholder="mint address (e.g. DezXAZ8z…)"
                 onChange={(e) => setNewToken((n) => ({ ...n, address: e.target.value }))}
               />
             </Field>
-            <Field label="decimals" hint="18 for most tokens — check the contract if unsure">
+            <Field label="decimals" hint="the mint's own decimals — USDC 6, SOL 9, BONK 5. Check Solscan; a wrong value mis-sizes every trade">
               <input
                 value={newToken.decimals}
                 inputMode="numeric"
@@ -500,8 +535,8 @@ export default function SettingsPage() {
               />
             </Field>
             <Field
-              label="max spot-vs-average gap (bps)"
-              hint={`Refuse a price when the current pool price has run this far from its time-average — the signature of a pool being pushed right now. Default ${d.maxPriceDivergenceBps} (${d.maxPriceDivergenceBps / 100}%).`}
+              label="max price disagreement (bps)"
+              hint={`Refuse a price when DexScreener and Jupiter disagree by more than this — the signature of a pool being pushed right now. Default ${d.maxPriceDivergenceBps} (${d.maxPriceDivergenceBps / 100}%).`}
             >
               <input
                 value={v("maxPriceDivergenceBps")}
@@ -512,13 +547,13 @@ export default function SettingsPage() {
             </Field>
           </div>
           <div className="grant-note">
-            Paste the contract address from the explorer — warden prices these from the PancakeSwap
-            pool (a time-averaged price, and only when the pool is deep enough to trust), never from
-            a Chainlink feed. Thin pools are refused rather than guessed at.
+            Paste the mint address from Solscan — warden prices these from the deepest DexScreener
+            pool, cross-checked against Jupiter, and only when the pool is deep enough to trust. Thin
+            pools and disagreeing sources are refused rather than guessed at.
             <br />
-            <b>Adding a token here doesn&apos;t let your agent trade it yet.</b> The tradable list
-            lives inside your signed key, so save this, then{" "}
-            <Link href="/grant">re-sign at /grant</Link> — free, instant, same wallet and same funds.
+            <b>Adding a token only makes it selectable.</b> Put it in the basket above to trade it. It
+            still has to pass those depth and price checks, and a buy is refused when there is no
+            sell route back to cash. No re-signing needed.
           </div>
 
           {/* ── DISCOVERY ──────────────────────────────────────────────────
@@ -540,13 +575,12 @@ export default function SettingsPage() {
                 </span>
               </span>
               <span className="field-hint">
-                Needs a Bitquery key above (or the gateway token, which works for both).
-                Without one this does nothing and says nothing.
+                Polls DexScreener for newly listed Solana pairs. No key needed.
               </span>
             </label>
             <Field
               label="check every (minutes)"
-              hint={`How often to look. Default ${d.discoveryIntervalMin}. The shared holder gateway allows only a few calls a minute per wallet, and your agent's brain draws on the same allowance.`}
+              hint={`How often to look. Default ${d.discoveryIntervalMin}. DexScreener's free tier is rate-limited, so don&apos;t go much lower.`}
             >
               <input
                 value={v("discoveryIntervalMin")}
@@ -557,12 +591,11 @@ export default function SettingsPage() {
             </Field>
           </div>
           <div className="grant-note">
-            Bitquery indexes BSC from genesis, including <b>PancakeSwap v3</b> — where new
-            pairs actually launch, and which your agent can&apos;t see by scanning. It reports
-            what it finds, with the depth and whether it could price it.
+            DexScreener lists new Solana pairs as they appear. warden reports what it finds, with the
+            depth and whether it could price it.
             <br />
-            <b>It never buys anything.</b> A pair it surfaces still needs you to add it above and
-            re-sign at <Link href="/grant">/grant</Link>, exactly as if you&apos;d found it yourself.
+            <b>It never buys anything.</b> A pair it surfaces still needs you to add it above and put
+            it in the basket, exactly as if you&apos;d found it yourself.
           </div>
 
           {/* ── SCOUT MODE ─────────────────────────────────────────────────
@@ -597,7 +630,7 @@ export default function SettingsPage() {
               </span>
             </label>
             <Field
-              label="scout budget (USDG)"
+              label="scout budget (USDC)"
               hint={`Most that may sit in unpriceable positions AT ONCE, measured by what you paid. Selling out frees it again. Default ${d.scoutBudgetUsdg} — you have to name a number.`}
             >
               <input
@@ -608,7 +641,7 @@ export default function SettingsPage() {
               />
             </Field>
             <Field
-              label="max per token (USDG)"
+              label="max per token (USDC)"
               hint={`Ceiling for any single unpriceable token, counting what you already put in — so topping up can't creep past a cap one buy would have hit. Default ${d.scoutPerTokenUsdg}.`}
             >
               <input
@@ -640,8 +673,8 @@ export default function SettingsPage() {
           <p className="grant-note" style={{ marginTop: 0 }}>
             Create a bot with <b>@BotFather</b> in Telegram (send <code>/newbot</code>), paste its
             token below, enable, and hit <b>test</b>. Then message your bot <code>/link {tg?.linkCode ?? "……"}</code> to
-            claim it. Commands and natural-language chat run inside the same policy wall — Telegram can
-            never exceed your signed grant.
+            claim it. Commands and natural-language chat run inside the same policy layer — Telegram can
+            never exceed your grant&apos;s caps.
           </p>
           <div className="grant-fields settings-grid">
             <Field
@@ -692,7 +725,7 @@ export default function SettingsPage() {
               </span>
               <span className="field-hint">Off = the bot can answer questions but not change state.</span>
             </label>
-            <Field label="chat trade ceiling" hint="Max USDG per chat-triggered trade — beneath your grant caps.">
+            <Field label="chat trade ceiling" hint="Max USDC per chat-triggered trade — beneath your grant caps.">
               <input
                 type="number"
                 min={1}
@@ -700,7 +733,7 @@ export default function SettingsPage() {
                 value={v("telegramMaxActionUsdg")}
                 onChange={set("telegramMaxActionUsdg")}
               />
-              <span className="field-unit">USDG</span>
+              <span className="field-unit">USDC</span>
             </Field>
             <label className="field settings-field">
               <span className="field-label">allow transfers</span>
@@ -709,10 +742,10 @@ export default function SettingsPage() {
                 <span className="field-unit">{tgTransferVal ? "/transfer with /confirm" : "off"}</span>
               </span>
               <span className="field-hint">
-                Lets chat send USDG out (always asks to /confirm; amount capped on-chain by your per-trade cap). Needs a grant created after this feature shipped.
+                Lets chat send USDC out — only to the withdrawal addresses you registered when creating the wallet (always asks to /confirm; amount capped by your per-trade cap).
               </span>
             </label>
-            <Field label="daily transfer budget" hint="Max USDG chat transfers may send per day — on top of the grant caps.">
+            <Field label="daily transfer budget" hint="Max USDC chat transfers may send per day — on top of the grant caps.">
               <input
                 type="number"
                 min={1}
@@ -720,7 +753,7 @@ export default function SettingsPage() {
                 value={v("telegramTransferDailyUsdg")}
                 onChange={set("telegramTransferDailyUsdg")}
               />
-              <span className="field-unit">USDG</span>
+              <span className="field-unit">USDC</span>
             </Field>
             <label className="field settings-field">
               <span className="field-label">proactive pings</span>
@@ -728,7 +761,7 @@ export default function SettingsPage() {
                 <input type="checkbox" checked={tgNotifyVal} onChange={(e) => setTgNotify(e.target.checked)} style={{ width: "auto" }} />
                 <span className="field-unit">{tgNotifyVal ? "trade pings + warnings + daily report" : "quiet"}</span>
               </span>
-              <span className="field-hint">The bot messages you first: trades landing, drawdown/gas/expiry warnings, price alerts, and the daily campfire report.</span>
+              <span className="field-hint">The bot messages you first: trades landing, drawdown/low-SOL/expiry warnings, price alerts, and the daily campfire report.</span>
             </label>
             {tgNotifyVal && (
               <Field
@@ -981,86 +1014,31 @@ export default function SettingsPage() {
           <div className="grant-fields settings-grid">
             <Field
               label="mainnet RPC override"
-              hint="Optional. The public RPC rate-limits at 1-minute ticks; a free Alchemy/QuickNode endpoint is smoother."
+              hint="Optional. The public Solana RPC rate-limits hard at 1-minute ticks; a free Helius / QuickNode / Triton endpoint is smoother. The URL often embeds a key — it stays on this machine and is never sent back to the browser."
             >
-              <input type="url" placeholder={urlPlaceholder("rpcMainnet", "default: bsc-dataseed.binance.org")} value={draft.rpcMainnet ?? ""} onChange={set("rpcMainnet")} />
+              <input type="url" placeholder={urlPlaceholder("rpcMainnet", "default: api.mainnet-beta.solana.com")} value={draft.rpcMainnet ?? ""} onChange={set("rpcMainnet")} />
             </Field>
-            <Field label="testnet RPC override" hint="Optional.">
-              <input type="url" placeholder={urlPlaceholder("rpcTestnet", "default: data-seed-prebsc-1-s1.binance.org")} value={draft.rpcTestnet ?? ""} onChange={set("rpcTestnet")} />
-            </Field>
-            <Field
-              label="bundler URL override"
-              hint="Advanced — only if you use Alchemy or a self-hosted bundler instead of a Pimlico key. Takes precedence over the Pimlico key; the chain id must match your wallet's chain."
-            >
-              <input type="url" placeholder={urlPlaceholder("bundlerUrl", "https://…/rpc?apikey=…")} value={draft.bundlerUrl ?? ""} onChange={set("bundlerUrl")} />
+            <Field label="devnet RPC override" hint="Optional. Only used for practice wallets.">
+              <input type="url" placeholder={urlPlaceholder("rpcDevnet", "default: api.devnet.solana.com")} value={draft.rpcDevnet ?? ""} onChange={set("rpcDevnet")} />
             </Field>
             <Field
-              label="breaker contract"
-              hint="Deployed BreakerRegistry address. Once set, a tripped breaker halts all trading at the wall."
+              label="priority fee"
+              hint={`Micro-lamports per compute unit added to each swap so it lands under load. 0 lets Jupiter choose. Default ${d.priorityFeeMicroLamports}. Every lamport comes out of the wallet's SOL.`}
             >
-              <input type="text" placeholder="0x…" value={v("breakerAddress")} onChange={set("breakerAddress")} />
-            </Field>
-            {/* The Rialto integrator-key fields lived here. Rialto is a
-                Robinhood-Chain-only venue with no BSC deployment (see
-                packages/core/src/protocols.ts), the venue picker below offers
-                only pancakeswap, and its hint promised "real stock-token
-                routing" — a capability that cannot exist on this chain. A key
-                field that can never do anything is worse than no field: it
-                reads as a feature you haven't set up yet. The settings keys
-                themselves are left alone so nobody's saved config is rewritten. */}
-          </div>
-
-          <div className="settings-section mono">virtuals terminal</div>
-          <div className="grant-fields settings-grid">
-            <label className="field settings-field">
-              <span className="field-label">stream to Virtuals</span>
-              <span className="field-input">
-                <input type="checkbox" checked={virtualsEnabledVal} onChange={(e) => setVirtualsEnabled(e.target.checked)} style={{ width: "auto" }} />
-                <span className="field-unit">{virtualsEnabledVal ? "live activity → your Virtuals agent page" : "off"}</span>
-              </span>
-              <span className="field-hint">
-                Publishes landed trades and the daily report to your agent&apos;s public page on
-                app.virtuals.io. <b>Outbound &amp; public</b> — off by default; nothing streams until
-                you turn this on and add a key.
-              </span>
-            </label>
-            <Field
-              label="Virtuals API key"
-              hint="From your agent's page on app.virtuals.io. Stays on your machine; used only to post activity logs — it can never trade or move funds."
-            >
-              <input
-                type="password"
-                placeholder={secretPlaceholder(view.virtualsApiKey)}
-                value={draft.virtualsApiKey ?? ""}
-                onChange={set("virtualsApiKey")}
-              />
-              {view.virtualsApiKey.set && (
-                <button type="button" className="btn-kill settings-clear" onClick={() => setDraft((x) => ({ ...x, virtualsApiKey: "" }))}>
-                  clear
-                </button>
-              )}
+              <input type="number" min={0} placeholder={String(d.priorityFeeMicroLamports)} value={v("priorityFeeMicroLamports")} onChange={set("priorityFeeMicroLamports")} />
+              <span className="field-unit">µ◎/CU</span>
             </Field>
             <Field
-              label="bitquery api key"
-              action={{ href: "https://account.bitquery.io/", label: "get a key" }}
-              hint="Lets your agent SEE what it otherwise can't: Bitquery indexes BSC from genesis, including PancakeSwap v3 — where new pairs and graduating tokens actually launch. Discovery only: it can tell your agent a pair exists, never authorise a trade in one. Everything it finds still has to clear the same depth and price guards."
+              label="max price impact"
+              hint={`Refuse a swap whose quoted price impact is above this — the signature of a thin pool. Default ${d.maxPriceImpactBps} (${d.maxPriceImpactBps / 100}%).`}
             >
-              <input
-                type="password"
-                placeholder={secretPlaceholder(view.bitqueryApiKey)}
-                value={draft.bitqueryApiKey ?? ""}
-                onChange={set("bitqueryApiKey")}
-              />
-              {view.bitqueryApiKey.set && (
-                <button type="button" className="btn-kill settings-clear" onClick={() => setDraft((x) => ({ ...x, bitqueryApiKey: "" }))}>
-                  clear
-                </button>
-              )}
+              <input type="number" min={1} max={5000} placeholder={String(d.maxPriceImpactBps)} value={v("maxPriceImpactBps")} onChange={set("maxPriceImpactBps")} />
+              <span className="field-unit">bps</span>
             </Field>
             <Field
               label="gateway token"
               action={{ href: `${WARDEN_GATEWAY_ORIGIN}/claim`, label: "claim one" }}
-              hint="Claim a token at the hosted gateway to use its shared Bitquery discovery without your own account. The same token also works as the hosted AI provider's key, but the two are independent: use Claude for thinking and the gateway for discovery if you like. Your own Bitquery key above always takes precedence."
+              hint="Optional. A token claimed at the hosted gateway, usable as the hosted AI provider's key. Your own provider key above always takes precedence."
             >
               <input
                 type="password"
@@ -1078,9 +1056,9 @@ export default function SettingsPage() {
 
           <div className="settings-section mono">trading knobs</div>
           <div className="grant-fields settings-grid">
-            <Field label="swap venue" hint="PancakeSwap v3 — the only execution venue on BSC (permissionless, no integrator key needed).">
+            <Field label="swap venue" hint="Jupiter — the only execution venue. It routes across Raydium, Orca, Meteora and others.">
               <select value={v("swapVenue") || d.swapVenue} onChange={set("swapVenue")}>
-                <option value="pancakeswap">pancakeswap</option>
+                <option value="jupiter">jupiter</option>
               </select>
             </Field>
             <Field label="max slippage" hint="vs the pre-trade quote.">
@@ -1095,17 +1073,17 @@ export default function SettingsPage() {
               <input type="number" min={15} max={3600} placeholder={String(d.tickSeconds)} value={v("tickSeconds")} onChange={set("tickSeconds")} />
               <span className="field-unit">sec</span>
             </Field>
-            <Field label="buy per tick" hint="steady-basket: USDG deployed across the basket each tick.">
+            <Field label="buy per tick" hint="steady-basket: USDC deployed across the basket each tick.">
               <input type="number" min={1} placeholder={String(d.buyPerTickUsdg)} value={v("buyPerTickUsdg")} onChange={set("buyPerTickUsdg")} />
-              <span className="field-unit">USDG</span>
+              <span className="field-unit">USDC</span>
             </Field>
-            <Field label="idle cash floor" hint="steady-basket: cash kept liquid; the excess sweeps to the Morpho vault.">
+            <Field label="idle cash floor" hint="steady-basket: USDC kept in reserve — it only buys while cash stays above this.">
               <input type="number" min={0} placeholder={String(d.idleFloorUsdg)} value={v("idleFloorUsdg")} onChange={set("idleFloorUsdg")} />
-              <span className="field-unit">USDG</span>
+              <span className="field-unit">USDC</span>
             </Field>
-            <Field label="gap budget" hint="weekend-gap: total USDG deployed per gap window.">
+            <Field label="gap budget" hint="weekend-gap: total USDC deployed per gap window.">
               <input type="number" min={1} placeholder={String(d.gapEnterBudgetUsdg)} value={v("gapEnterBudgetUsdg")} onChange={set("gapEnterBudgetUsdg")} />
-              <span className="field-unit">USDG</span>
+              <span className="field-unit">USDC</span>
             </Field>
             <Field label="Claude / vision model" hint="Model id used when the brain is Anthropic, and for screen vision. The active provider's model is set up top under “AI provider”.">
               <input type="text" placeholder={d.llmModel} value={v("llmModel")} onChange={set("llmModel")} />
@@ -1116,14 +1094,14 @@ export default function SettingsPage() {
             </Field>
             <Field label="LLM max per action" hint="Hard strategist ceiling per proposed trade — beneath the grant caps.">
               <input type="number" min={1} placeholder={String(d.llmMaxActionUsdg)} value={v("llmMaxActionUsdg")} onChange={set("llmMaxActionUsdg")} />
-              <span className="field-unit">USDG</span>
+              <span className="field-unit">USDC</span>
             </Field>
           </div>
 
           </details>
 
-          <button className="grant-btn" onClick={() => void save()} disabled={status === "saving…"}>
-            {status ?? "save settings"}
+          <button className="grant-btn" onClick={() => void save()} disabled={status === "saving…" || !liveConfirmOk}>
+            {status ?? (liveConfirmOk ? "save settings" : "type the confirmation phrase to save")}
           </button>
           {errors.length > 0 && (
             <div className="grant-error mono">

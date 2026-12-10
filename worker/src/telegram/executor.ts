@@ -20,7 +20,7 @@ import { WALLET_TEXT } from "./reads";
  * original transfer-only store so a pending PC action and a pending transfer
  * share one per-chat slot (the latest ask wins). */
 export type PendingAction =
-  | { kind: "transfer"; to: `0x${string}`; usdg: number; expiresAt: number }
+  | { kind: "transfer"; to: string; usdg: number; expiresAt: number }
   | { kind: "shell"; cmd: string; expiresAt: number }
   | { kind: "getfile"; path: string; expiresAt: number }
   | { kind: "type"; text: string; expiresAt: number }
@@ -54,7 +54,7 @@ export interface CommandDeps {
   /** Build a bounded TradeIntent and route it through processIntent → policy wall. */
   trade(side: "buy" | "sell", symbol: string, usdg: number): Promise<string>;
   /** Build a bounded transfer intent and route it through processIntent → policy wall. */
-  transfer(to: `0x${string}`, usdg: number): Promise<string>;
+  transfer(to: string, usdg: number): Promise<string>;
   /** Pending-confirm store, bound to this chat by the service. */
   getPending(): PendingAction | null;
   setPending(p: PendingAction): void;
@@ -156,7 +156,7 @@ export async function executeCommand(cmd: Command, deps: CommandDeps): Promise<s
       let note = "";
       if (ceiling !== undefined && usdg > ceiling) {
         usdg = ceiling;
-        note = ` (clamped to your on-chain per-trade cap of ${ceiling} USDG — raise that by re-signing a grant in the dashboard)`;
+        note = ` (clamped to your per-trade cap of ${ceiling} USDC — raise it by creating a new grant in the dashboard)`;
       }
       deps.setCap(usdg);
       return `🧢 chat per-action ceiling set to ${usdg} USDG${note}.`;
@@ -177,7 +177,7 @@ export async function executeCommand(cmd: Command, deps: CommandDeps): Promise<s
         return "🔒 transfers from chat are off. Turn on “allow transfers” for Telegram in the dashboard first.";
       }
       if (!deps.grantHasTransfer) {
-        return "🧱 your permission wall predates transfers — discard the grant and re-create your wallet at /grant to add the (capped) transfer permission.";
+        return "🧱 this wallet has no registered withdrawal address, so it can't send funds out — add one at /grant first (it's a safety feature: a compromised agent can only ever pay a destination you chose in advance).";
       }
       let usdg = cmd.usdg;
       let note = "";

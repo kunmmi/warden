@@ -7,7 +7,7 @@
 
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { bscTestnet } from "../../../packages/core/src/index";
+import { SOLANA_DEVNET } from "../../../packages/core/src/index";
 import { homePaths } from "../home";
 import { esc } from "./api";
 
@@ -52,19 +52,10 @@ export function readStatus(ctx: StatusContext): string {
     lines.push(`• mode: 📜 <b>paper</b> — fills simulate at live prices, nothing signs`);
   }
   if (ctx.chainId !== null) {
-    if (ctx.chainId === bscTestnet.id) {
-      // Say the quiet part out loud: people fund testnet, see 0, and think it's
-      // broken. It isn't — the token registry is mainnet-only, so on-chain reads
-      // there always return 0, and practice never spends those funds anyway.
-      lines.push(`• chain: testnet ${ctx.chainId} — <b>practice only</b> (no real swaps)`);
-      lines.push(
-        `• ℹ️ testnet funds you send are <b>not used and not shown</b> — warden only knows mainnet ` +
-          `token addresses, so a funded balance reads 0 here. It paper-trades a simulated ` +
-          `${ctx.paperStartUsdg ?? 1000} USDG book at live prices. Real trades → switch to mainnet, ` +
-          `add a bundler key, fund the smart account.`,
-      );
+    if (ctx.chainId === SOLANA_DEVNET) {
+      lines.push(`• chain: devnet — <b>practice only</b> (no real swaps; Jupiter has no devnet market)`);
     } else {
-      lines.push(`• chain: <b>mainnet ${ctx.chainId} · REAL FUNDS</b>`);
+      lines.push(`• chain: <b>Solana mainnet · REAL FUNDS when live trading is on</b>`);
     }
   }
   if (ctx.grant) {
@@ -353,7 +344,7 @@ export function readBrag(ctx: StatusContext): string {
       `<b>your agent's scorecard</b>`,
       `${bar}`,
       `• P&amp;L: <b>${usd(delta)}</b> (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%) over ${days}d`,
-      `• equity: ${last.equity_usdg.toFixed(2)} USDT · strategy: ${esc(ctx.strategy)}${best}`,
+      `• equity: ${last.equity_usdg.toFixed(2)} USDC · strategy: ${esc(ctx.strategy)}${best}`,
       ``,
       `self-hosted on warden — your keys, your caps`,
     ].join("\n");
@@ -470,15 +461,14 @@ export const WALLET_TEXT = [
   "<b>your wallet lives in the dashboard</b> — not in chat.",
   "",
   "Open <b>http://localhost:3100/grant</b> on the machine running warden:",
-  "• <b>new wallet</b> — create an agent wallet, then fund it. on <b>mainnet</b>: BNB (gas) + USDT (trading capital). on <b>testnet</b>: gas only — USDT sent to a testnet account is never shown and never traded",
-  "• <b>restore a funded wallet</b> — paste your owner key to bring an already-funded wallet back: same address, same funds, no gas (on testnet the USDT figure still reads 0 — warden only knows mainnet token addresses; the BNB figure is real)",
-  "• if it says <i>“this wallet isn’t active”</i> → hit <b>re-arm this wallet</b> (one click, no key needed)",
+  "• <b>new agent wallet</b> — creates a fresh Solana keypair on your machine and shows its address. Fund it with <b>SOL</b> (fees, keep ~0.05) and <b>USDC</b> (trading capital) — only send what you are prepared to lose",
+  "• <b>restore</b> — paste a previously exported agent key to bring the same wallet back",
   "",
-  "To move funds <b>out</b>: the dashboard’s <b>recover funds</b> panel, or run <code>warden recover</code> in your terminal.",
+  "To move funds <b>out</b>: run <code>warden recover</code> in your terminal, or export the key from the dashboard and import it into Phantom/Solflare.",
   "",
-  "Heads-up: the address you funded is a <b>smart account</b>, not a MetaMask wallet — importing your owner key into MetaMask shows a different, empty address. That’s normal; your funds are safe at the account address.",
+  "Heads-up: this is a plain hot wallet. The caps are enforced by warden, not by the chain, so the amount you fund is the most it can ever lose.",
   "",
-  "Why not here? Your owner key never touches chat — wallet actions stay on your machine.",
+  "Why not here? Your wallet key never touches chat — wallet actions stay on your machine.",
 ].join("\n");
 
 export const HELP_TEXT = [
@@ -492,7 +482,7 @@ export const HELP_TEXT = [
   "/strategy &lt;name&gt; — switch strategy (steady-basket, weekend-gap, llm-strategist, or your own)",
   "/cap &lt;usdg&gt; — set the per-action ceiling for chat trades",
   "/buy &lt;SYM&gt; &lt;usdg&gt; · /sell &lt;SYM&gt; &lt;usdg&gt; — trade (passes the policy wall)",
-  "/transfer &lt;0x…&gt; &lt;usdg&gt; — send USDG out (asks you to /confirm; enable in dashboard)",
+  "/transfer &lt;address&gt; &lt;usdc&gt; — send USDC to a registered withdrawal address (asks you to /confirm; enable in dashboard)",
   "/alert &lt;SYM&gt; &gt; &lt;price&gt; — ping me at a price · /alerts · /unalert &lt;n&gt;",
   "/wallet — create, restore, or recover a wallet (points you to the dashboard)",
   "/kill — destroy the grant, stand the band down",

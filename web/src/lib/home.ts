@@ -25,10 +25,11 @@ export const homePaths = {
   db: () => path.join(wardenHome(), "warden.db"),
   strategies: () => path.join(wardenHome(), "strategies"),
   /**
-   * Every wallet this machine has ever armed, one file per smart account.
+   * Every agent wallet this machine has ever armed, one file per wallet address.
    * grant.json is a SINGLE slot — creating or killing a wallet used to blow the
-   * old one away along with its owner key, stranding any funds in it forever.
-   * Grants are archived here first, so a funded wallet is never lost to a click.
+   * old one away along with its secret key, stranding any funds in it forever.
+   * Grants are archived here first (mode 0600), so a funded wallet is never lost
+   * to a click.
    */
   grantsArchive: () => path.join(wardenHome(), "grants"),
 };

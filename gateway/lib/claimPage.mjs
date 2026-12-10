@@ -10,18 +10,18 @@ export const CLAIM_HTML = `<!doctype html>
 <title>Merrymen AI — claim your key</title>
 <style>
   :root { color-scheme: dark; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0b0d; color: #e8e6e1;
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a0d12; color: #eef1f6;
          font: 15px/1.6 ui-sans-serif, system-ui, -apple-system, sans-serif; }
-  .card { width: min(92vw, 460px); background: #141416; border: 1px solid #26262b; border-radius: 16px; padding: 28px; }
+  .card { width: min(92vw, 460px); background: #141922; border: 1px solid #232a36; border-radius: 16px; padding: 28px; }
   h1 { font-size: 22px; margin: 0 0 4px; }
-  p { color: #a5a29b; margin: 8px 0; }
+  p { color: #9aa4b5; margin: 8px 0; }
   button { width: 100%; margin-top: 16px; padding: 12px; border-radius: 10px; border: 0; cursor: pointer;
-           background: #6f9c4b; color: #0b0b0d; font-weight: 700; font-size: 15px; }
+           background: #34d3a6; color: #04130d; font-weight: 700; font-size: 15px; }
   button:disabled { opacity: .5; cursor: default; }
-  code, .token { display: block; margin-top: 12px; padding: 12px; background: #0b0b0d; border: 1px solid #26262b;
+  code, .token { display: block; margin-top: 12px; padding: 12px; background: #0a0d12; border: 1px solid #232a36;
                  border-radius: 8px; word-break: break-all; font-family: ui-monospace, monospace; font-size: 13px; }
-  .ok { color: #8fce6a; } .err { color: #e08a7a; }
-  .tag { display:inline-block; font-size:12px; color:#8fce6a; border:1px solid #2e3a24; border-radius:999px; padding:2px 10px; }
+  .ok { color: #14f195; } .err { color: #e08a7a; }
+  .tag { display:inline-block; font-size:12px; color:#14f195; border:1px solid #2a4a3c; border-radius:999px; padding:2px 10px; }
 </style>
 </head>
 <body>

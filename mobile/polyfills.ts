@@ -4,14 +4,16 @@
 // What this file installs is load-bearing, and every failure here is a RUNTIME
 // one — nothing below fails a build, which is what makes it dangerous:
 //
-//   - viem and ox construct `new TextEncoder()` / `new TextDecoder()` at MODULE
-//     scope. So `import 'viem'` itself throws if those globals are absent — there
-//     is no lazy path that would let a later polyfill rescue it.
+//   - @noble/hashes (used by @scure/bip39 for the phrase and by SLIP-0010 key
+//     derivation) encodes strings with `new TextEncoder()`, and some of the
+//     libraries around it assume TextDecoder exists too. Hermes ships an encoder
+//     but no decoder, so the codecs are installed here, once, up front.
 //
 //   - @noble/hashes snapshots `globalThis.crypto` into a module-level const on
 //     first evaluation and never re-reads it. A getRandomValues polyfill
-//     installed after the first viem import anywhere in the graph is therefore
-//     permanently invisible, and key generation silently gets no entropy.
+//     installed after the first noble import anywhere in the graph is therefore
+//     permanently invisible, and generating a recovery phrase silently gets no
+//     entropy.
 //
 // READ THE ORDER AS WRITTEN. The one `import` below is hoisted above the
 // statements regardless of where it sits, so it is placed first to match. The
@@ -19,8 +21,8 @@
 // timing is controllable rather than hoisted — see installTextCodecs.
 
 // crypto.getRandomValues. React Native installs no `crypto` global at all.
-// Needed for KEY GENERATION only — ECDSA signing here is deterministic
-// (RFC-6979) and consumes no entropy. Independent of the codecs below.
+// Needed for PHRASE GENERATION only — ed25519 signing and SLIP-0010 derivation
+// are deterministic and consume no entropy. Independent of the codecs below.
 import "react-native-get-random-values";
 import { installTextCodecs } from "./textCodecs";
 
@@ -31,8 +33,8 @@ import { installTextCodecs } from "./textCodecs";
 installTextCodecs();
 
 // btoa / atob. Native in Hermes, so this branch is dead on-device; it exists so
-// a JSC or web target does not fail on the grant-serialization path, where
-// @zerodev/permissions calls btoa. `base-64` is installed rather than left as a
+// a JSC or web target still has them for anything that serializes to base64.
+// `base-64` is installed rather than left as a
 // bare require inside a dead branch: Metro resolves require() statically, so an
 // uninstalled module fails the BUILD even on a code path that never runs.
 if (typeof globalThis.btoa !== "function") {

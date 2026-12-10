@@ -11,15 +11,6 @@
       ],
       "@warden/core": [
         "../packages/core/src/index.ts"
-      ],
-      "viem": [
-        "./node_modules/viem"
-      ],
-      "viem/*": [
-        "./node_modules/viem/*"
-      ],
-      "@warden/recover": [
-        "../worker/src/recover.ts"
       ]
     }
   },

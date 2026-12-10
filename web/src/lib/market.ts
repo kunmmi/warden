@@ -1,53 +1,50 @@
 /**
  * Market data layer — server-side only.
  *
- * merrymen's original sourced this from Robinhood-Chain-specific infra with no
- * BSC equivalent: Chainlink feeds on issuer-backed Stock Tokens (v0's BSC
- * registry has none — see tokens.ts, every entry is `kind: "memecoin"` with
- * `chainlinkFeed: null`), the Stock Token contract's tokenPaused/uiMultiplier
- * (a Robinhood-Chain-only ERC-8056 mechanism, meaningless on a plain BEP-20),
- * Robinhood's Blockscout instance and CDN (wrong host for BSC), and Rialto (a
- * Robinhood-proprietary venue, no BSC equivalent — see protocols.ts).
+ * Prices come from the SAME reader the worker's tick loop uses
+ * (worker/src/venues/prices.ts): DexScreener's deepest pool as the primary
+ * source, cross-checked against Jupiter, with a liquidity floor and a divergence
+ * guard. A token that fails a guard is REFUSED with a reason — never silently
+ * priced from the other source — and the table says so ("thin pool") instead of
+ * showing a number nobody should act on.
  *
- * PRICE is now wired to the same PancakeSwap v3 TWAP reader the worker's own
- * tick loop uses (worker/src/venues/pool-prices.ts) — same cache, same
- * liquidity-floor/divergence guard, same refuse-rather-than-fabricate
- * philosophy, just pointed at this table instead of a trade decision. volume/
- * holders/logo stay explicitly null: there's still no BSC data source for
- * them, and MarketTable.tsx already renders those as "—" honestly.
+ * Covers the curated registry plus the owner's custom tokens, using the owner's
+ * minPoolLiquidityUsdg / maxPriceDivergenceBps. Prices are cluster-independent
+ * market data (mainnet liquidity), regardless of which cluster the agent's own
+ * wallet is on.
  *
- * Always reads BSC MAINNET, regardless of which chain the viewer's own grant
- * is on — these are real-world token prices, not account-scoped data, and the
- * underlying pools only have real liquidity on mainnet (testnet has none, see
- * wall.ts's own note that the wall is "inert on testnet").
- *
- * The reader is a module-level singleton so its cache (15-minute TWAP window,
- * ~60s TTL) actually helps across requests — this only works because the app
- * runs as one long-lived `next start` process, not a serverless function per
- * request.
+ * Volume and holder counts have no source wired in, so they stay null and the
+ * table renders "—" rather than inventing them.
  */
 
-import { readFile } from "node:fs/promises";
-import { createPublicClient, http } from "viem";
-import { STOCK_TOKENS, bscChain, type WardenSettings } from "@warden/core";
-import { homePaths } from "@/lib/home";
-import { createPoolPriceReader } from "../../../worker/src/venues/pool-prices";
-
-const MIN_POOL_LIQUIDITY_USDG_DEFAULT = 25_000;
-const MAX_PRICE_DIVERGENCE_BPS_DEFAULT = 500;
+import {
+  SETTINGS_DEFAULTS,
+  STOCK_TOKENS,
+  isValidCustomToken,
+  priceToNumber,
+  type Token,
+} from "@warden/core";
+import { readSettingsFile } from "@/lib/server-settings";
+import { readMarketPrices } from "../../../worker/src/venues/prices";
 
 export interface MarketToken {
   symbol: string;
   name: string;
-  kind: "stock" | "etf" | "memecoin";
+  /** Curated registry token, or one the owner added in settings. */
+  kind: "registry" | "custom";
+  /** SPL mint (base58, case-sensitive). */
   address: string;
+  decimals: number;
   logo: string | null;
   priceUsd: number | null;
-  /** Unix seconds of the last Chainlink update; null when the token has no feed. */
+  /** Unix seconds the price was read; null when there is no price. */
   priceUpdatedAt: number | null;
-  paused: boolean;
-  /** 1.0 = no pending corporate action. */
-  uiMultiplier: number | null;
+  /** Where the accepted price came from — null when refused. */
+  source: "dexscreener" | "jupiter" | null;
+  /** Route + depth, e.g. "raydium · $29,000,000 deep". */
+  detail: string | null;
+  /** Deepest-pool liquidity in USD, when a market was found at all. */
+  liquidityUsd: number | null;
   volume24hUsd: number | null;
   holders: number | null;
   /** Why this token has no price right now — set only when refused, never fabricated. */
@@ -56,56 +53,56 @@ export interface MarketToken {
 
 export interface MarketData {
   fetchedAt: number;
+  /** The whole fetch failed (network / DexScreener down) — nothing is known. */
+  failed: boolean;
+  minLiquidityUsd: number;
   tokens: MarketToken[];
 }
 
-async function readSettings(): Promise<WardenSettings> {
-  try {
-    return JSON.parse((await readFile(homePaths.settings(), "utf8")).replace(/^﻿/, "")) as WardenSettings;
-  } catch {
-    return {};
-  }
-}
-
-const poolPrices = createPoolPriceReader();
-const publicClient = createPublicClient({ chain: bscChain, transport: http() });
+// A short cache: the table polls every 30s and the demo band shares it.
+let cache: { at: number; data: MarketData } | null = null;
+const TTL_MS = 15_000;
 
 export async function fetchMarket(): Promise<MarketData> {
+  if (cache && Date.now() - cache.at < TTL_MS) return cache.data;
+
   const nowSec = Math.floor(Date.now() / 1000);
-  const settings = await readSettings();
+  const settings = await readSettingsFile();
+  const minLiquidityUsd = settings.minPoolLiquidityUsdg ?? SETTINGS_DEFAULTS.minPoolLiquidityUsdg;
+  const maxDivergenceBps = settings.maxPriceDivergenceBps ?? SETTINGS_DEFAULTS.maxPriceDivergenceBps;
 
-  const { quotes, refused } = await poolPrices.read({
-    client: publicClient,
-    tokens: STOCK_TOKENS,
-    guard: {
-      minLiquidityUsdg: BigInt(Math.round((settings.minPoolLiquidityUsdg ?? MIN_POOL_LIQUIDITY_USDG_DEFAULT) * 1e6)),
-      maxDivergenceBps: settings.maxPriceDivergenceBps ?? MAX_PRICE_DIVERGENCE_BPS_DEFAULT,
-    },
-    nowSec,
-  });
-  const refusedBySymbol = new Map(refused.map((r) => [r.symbol, r.reason]));
+  const registry = new Set(STOCK_TOKENS.map((t) => t.address));
+  const custom = (settings.customTokens ?? []).filter(isValidCustomToken).filter((t) => !registry.has(t.address));
+  const universe: (Token & { kind: MarketToken["kind"] })[] = [
+    ...STOCK_TOKENS.map((t) => ({ ...t, kind: "registry" as const })),
+    ...custom.map((t) => ({ symbol: t.symbol, name: t.symbol, address: t.address, decimals: t.decimals, kind: "custom" as const })),
+  ];
 
-  const tokens: MarketToken[] = STOCK_TOKENS.map((t) => {
-    const quote = quotes.get(t.symbol);
+  const market = await readMarketPrices(universe, { minLiquidityUsd, maxDivergenceBps });
+
+  const tokens: MarketToken[] = universe.map((t) => {
+    const quote = market.prices.get(t.symbol);
+    const liq = market.liquidityUsd.get(t.symbol);
+    const refused = market.refusals.get(t.symbol);
     return {
       symbol: t.symbol,
       name: t.name,
       kind: t.kind,
       address: t.address,
+      decimals: t.decimals,
       logo: null,
-      priceUsd: quote ? Number(quote.price8) / 1e8 : null,
-      // A TWAP is time-averaged by construction, not stale in the Chainlink
-      // sense — see pool-prices.ts's own note. Stamping "now" on every fresh
-      // quote is what makes MarketTable.tsx correctly show "live" instead of
-      // misreading pool prices through Chainlink's staleness rules.
+      priceUsd: quote ? priceToNumber(quote.price) : null,
       priceUpdatedAt: quote ? nowSec : null,
-      paused: false,
-      uiMultiplier: null,
+      source: quote ? quote.source : null,
+      detail: quote?.detail ?? null,
+      liquidityUsd: liq ?? null,
       volume24hUsd: null,
       holders: null,
-      refusedReason: quote ? null : (refusedBySymbol.get(t.symbol) ?? null),
+      refusedReason: quote ? null : (refused ?? (market.failed ? "price sources unreachable" : null)),
     };
   });
 
-  return { fetchedAt: nowSec, tokens };
+  const data: MarketData = { fetchedAt: nowSec, failed: market.failed, minLiquidityUsd, tokens };
+  cache = { at: Date.now(), data };
+  return data;
 }

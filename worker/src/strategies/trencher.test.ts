@@ -26,7 +26,7 @@ const candidate = (over: Partial<Candidate> = {}): Candidate => ({
   liquidityUsd: 120_000,
   fdvUsd: 800_000,
   ageSec: 45 * 60,
-  price8: p8(0.001),
+  price: p8(0.001),
   ...over,
 });
 
@@ -94,7 +94,7 @@ describe("shouldEnter — every condition must hold", () => {
 const position = (over: Partial<OpenPosition> = {}): OpenPosition => ({
   symbol: "CATE",
   token: "0x00000000000000000000000000000000000000c1",
-  entryPrice8: p8(0.001),
+  entryPrice: p8(0.001),
   entryLiquidityUsd: 120_000,
   entrySec: NOW - 3600,
   costUsdg: 5_000_000n,
@@ -102,14 +102,14 @@ const position = (over: Partial<OpenPosition> = {}): OpenPosition => ({
 });
 
 describe("shouldExit — any one condition is enough", () => {
-  const flat = { price8: p8(0.001), liquidityUsd: 120_000, nowSec: NOW };
+  const flat = { price: p8(0.001), liquidityUsd: 120_000, nowSec: NOW };
 
   it("holds when nothing has broken", () => {
     assert.equal(shouldExit(position(), flat, cfg).exit, false);
   });
 
   it("LEAVES when it can no longer be priced, before anything else is checked", () => {
-    const v = shouldExit(position(), { ...flat, price8: null }, cfg);
+    const v = shouldExit(position(), { ...flat, price: null }, cfg);
     assert.equal(v.exit, true);
     assert.match(v.exit === true ? v.why : "", /can't be priced/);
   });
@@ -128,13 +128,13 @@ describe("shouldExit — any one condition is enough", () => {
   });
 
   it("stops out on a drawdown", () => {
-    const v = shouldExit(position(), { ...flat, price8: p8(0.0005) }, cfg);
+    const v = shouldExit(position(), { ...flat, price: p8(0.0005) }, cfg);
     assert.equal(v.exit, true);
     assert.match(v.exit === true ? v.why : "", /down/);
   });
 
   it("takes profit on the way up", () => {
-    const v = shouldExit(position(), { ...flat, price8: p8(0.0025) }, cfg);
+    const v = shouldExit(position(), { ...flat, price: p8(0.0025) }, cfg);
     assert.equal(v.exit, true);
     assert.match(v.exit === true ? v.why : "", /up/);
   });
@@ -171,7 +171,7 @@ describe("priceMoveBps", () => {
 
 describe("makeTrencher — a standing refusal is said once, not every tick", () => {
   const snap = {
-    sequencerUp: true,
+    networkUp: true,
     holdings: new Map(),
     prices: new Map(),
     pausedTokens: new Set<string>(),
@@ -182,8 +182,8 @@ describe("makeTrencher — a standing refusal is said once, not every tick", () 
 
   const deps = (candidates: Candidate[], notes: string[]) => ({
     cfg: TRENCHER_DEFAULTS,
-    swapRouter: "0x00000000000000000000000000000000000000ff" as `0x${string}`,
-    usdgToken: "0x00000000000000000000000000000000000000ee" as `0x${string}`,
+    swapProgram: "0x00000000000000000000000000000000000000ff" as string,
+    usdgToken: "0x00000000000000000000000000000000000000ee" as string,
     candidates: () => candidates,
     open: () => [],
     liquidityOf: () => null,

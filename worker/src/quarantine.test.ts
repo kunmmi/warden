@@ -32,7 +32,7 @@ describe("quarantineOf", () => {
   });
 
   it("falls back to a truthful reason when the guard didn't give one", () => {
-    assert.match(quarantineOf(["WEN"], cost, reason).holdings[0]!.reason, /no Chainlink feed/);
+    assert.match(quarantineOf(["WEN"], cost, reason).holdings[0]!.reason, /no market deep enough to trust/);
   });
 
   it("a zero-cost holding contributes nothing — we know neither value nor cost", () => {

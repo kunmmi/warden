@@ -39,7 +39,7 @@ import type { Snapshot, Strategy } from "./types";
 /** What the tick knows about a token it might enter. All chain-derived. */
 export interface Candidate {
   symbol: string;
-  token: `0x${string}`;
+  token: string;
   decimals: number;
   /** Passed the depth + divergence guards this tick. */
   priceable: boolean;
@@ -49,14 +49,14 @@ export interface Candidate {
   fdvUsd: number;
   /** Seconds since the pool was initialized. */
   ageSec: number;
-  price8: bigint;
+  price: bigint;
 }
 
 /** What we remember about something already held, so exits can be judged. */
 export interface OpenPosition {
   symbol: string;
-  token: `0x${string}`;
-  entryPrice8: bigint;
+  token: string;
+  entryPrice: bigint;
   /** Depth at the moment of entry — the baseline a drain is measured against. */
   entryLiquidityUsd: number;
   entrySec: number;
@@ -160,11 +160,11 @@ export type ExitVerdict = { exit: false } | { exit: true; why: string };
  */
 export function shouldExit(
   pos: OpenPosition,
-  now: { price8: bigint | null; liquidityUsd: number | null; nowSec: number },
+  now: { price: bigint | null; liquidityUsd: number | null; nowSec: number },
   cfg: TrencherConfig,
 ): ExitVerdict {
   // Can't price it any more. Whatever happened, the window to leave is closing.
-  if (now.price8 === null || now.price8 <= 0n) {
+  if (now.price === null || now.price <= 0n) {
     return { exit: true, why: "can't be priced any more — leaving while there's still a route" };
   }
   // Liquidity walking out is the shape a rug actually takes, and it precedes
@@ -177,7 +177,7 @@ export function shouldExit(
     const pct = Math.round((1 - now.liquidityUsd / pos.entryLiquidityUsd) * 100);
     return { exit: true, why: `${pct}% of the liquidity has left since entry` };
   }
-  const bps = priceMoveBps(pos.entryPrice8, now.price8);
+  const bps = priceMoveBps(pos.entryPrice, now.price);
   if (bps <= -cfg.stopLossBps) return { exit: true, why: `down ${Math.abs(bps / 100).toFixed(1)}% from entry` };
   if (bps >= cfg.takeProfitBps) return { exit: true, why: `up ${(bps / 100).toFixed(1)}% from entry` };
   if (now.nowSec - pos.entrySec > cfg.maxHoldSec) {
@@ -187,21 +187,21 @@ export function shouldExit(
 }
 
 /** Signed move from entry to now, in bps. Negative = down. */
-export function priceMoveBps(entry8: bigint, now8: bigint): number {
-  if (entry8 <= 0n) return 0;
-  return Number(((now8 - entry8) * 10_000n) / entry8);
+export function priceMoveBps(entry: bigint, now: bigint): number {
+  if (entry <= 0n) return 0;
+  return Number(((now - entry) * 10_000n) / entry);
 }
 
 export interface TrencherDeps {
   cfg: TrencherConfig;
-  swapRouter: `0x${string}`;
-  usdgToken: `0x${string}`;
+  swapProgram: string;
+  usdgToken: string;
   /** Candidates the discovery pass surfaced and the tick could price. */
   candidates: () => readonly Candidate[];
   /** What's currently held from previous entries. */
   open: () => readonly OpenPosition[];
   /** Live depth for a held token, when it's still readable. */
-  liquidityOf: (token: `0x${string}`) => number | null;
+  liquidityOf: (token: string) => number | null;
   onNote?: (level: "ok" | "warn", message: string) => void;
 }
 
@@ -231,7 +231,7 @@ export function makeTrencher(deps: TrencherDeps): Strategy {
     async tick(snap: Snapshot): Promise<TradeIntent[]> {
       const nowSec = Math.floor(Date.now() / 1000);
       const intents: TradeIntent[] = [];
-      if (!snap.sequencerUp) return intents;
+      if (!snap.networkUp) return intents;
 
       // ── exits first, always ────────────────────────────────────────────
       const openNow = deps.open();
@@ -242,7 +242,7 @@ export function makeTrencher(deps: TrencherDeps): Strategy {
         const verdict = shouldExit(
           pos,
           {
-            price8: quote?.price8 ?? null,
+            price: quote?.price ?? null,
             liquidityUsd: deps.liquidityOf(pos.token),
             nowSec,
           },
@@ -252,7 +252,7 @@ export function makeTrencher(deps: TrencherDeps): Strategy {
         deps.onNote?.("warn", `trencher: selling ${label(pos)} — ${verdict.why}`);
         intents.push({
           kind: "swap",
-          target: deps.swapRouter,
+          target: deps.swapProgram,
           sellToken: pos.token,
           buyToken: deps.usdgToken,
           sellAmountRaw: held.rawBalance, // the whole position; partials leave a tail
@@ -265,19 +265,19 @@ export function makeTrencher(deps: TrencherDeps): Strategy {
       const candidates = deps.candidates();
       // Forget candidates that rolled off the list, so if one comes back its
       // reason is stated afresh rather than silently suppressed.
-      const liveKeys = new Set(candidates.map((c) => c.token.toLowerCase()));
+      const liveKeys = new Set(candidates.map((c) => c.token));
       for (const key of lastRefusal.keys()) if (!liveKeys.has(key)) lastRefusal.delete(key);
 
       for (const c of candidates) {
         if (heldSymbols.has(c.symbol)) continue;
-        if (snap.pausedTokens.has(c.token.toLowerCase())) continue;
+        if (snap.pausedTokens.has(c.token)) continue;
         const size = deps.cfg.perEntryUsdg;
         // Respect the daily headroom as a sizing hint, exactly as other
         // strategies do — the wall still refuses anything over, this just stops
         // the same oversized intent being re-proposed every tick forever.
         if (size > snap.spendHeadroomUsdg || size > snap.perTradeCapUsdg) continue;
         const verdict = shouldEnter(c, deps.cfg, nowSec);
-        const key = c.token.toLowerCase();
+        const key = c.token;
         if (!verdict.enter) {
           if (lastRefusal.get(key) !== verdict.why) {
             lastRefusal.set(key, verdict.why);
@@ -293,7 +293,7 @@ export function makeTrencher(deps: TrencherDeps): Strategy {
         );
         intents.push({
           kind: "swap",
-          target: deps.swapRouter,
+          target: deps.swapProgram,
           sellToken: deps.usdgToken,
           buyToken: c.token,
           sellAmountRaw: size,

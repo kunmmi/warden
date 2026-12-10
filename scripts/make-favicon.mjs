@@ -16,7 +16,7 @@ const small = await sharp(SRC).resize(128, 128, { fit: "cover" }).jpeg({ quality
 const b64 = small.toString("base64");
 
 const svg = `<svg width="64" height="64" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect width="100" height="100" rx="22" fill="#0b0e0a"/>
+  <rect width="100" height="100" rx="22" fill="#0a0d12"/>
   <defs>
     <clipPath id="round">
       <rect x="6" y="6" width="88" height="88" rx="18"/>

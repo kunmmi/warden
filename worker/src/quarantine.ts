@@ -6,7 +6,7 @@
  * feeds equity, P&L and the drawdown breaker. That refusal is correct. But it
  * left a hole: the moment ONE such token was held, the tick stopped publishing
  * equity at all — no high-water mark, no fee accrual, no breaker — for the whole
- * book, including the deep, Chainlink-priced majority of it. One unpriceable
+ * book, including the deep, well-priced majority of it. One unpriceable
  * dust position blinded every safety mechanism the owner was relying on.
  *
  * THE FIX. Carry an unpriceable position at what it COST.
@@ -56,7 +56,7 @@ export function quarantineOf(
     holdings.push({
       symbol,
       costUsdg,
-      reason: reasonOf(symbol) ?? "no Chainlink feed and no pool deep enough to trust",
+      reason: reasonOf(symbol) ?? "no market deep enough to trust",
     });
   }
   return { holdings, totalCostUsdg };

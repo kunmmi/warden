@@ -2,13 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { MarketData, MarketToken } from "@/lib/market";
-
-function fmtPrice(p: number | null): string {
-  if (p === null) return "—";
-  return p >= 1000
-    ? p.toLocaleString(undefined, { maximumFractionDigits: 0 })
-    : p.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
+import { fmtUsdPrice } from "@/lib/format";
 
 function fmtCompact(n: number | null): string {
   if (n === null) return "—";
@@ -18,21 +12,22 @@ function fmtCompact(n: number | null): string {
   return n.toFixed(0);
 }
 
-function feedAge(updatedAt: number | null, now: number): string {
-  if (updatedAt === null) return "no feed";
+function age(updatedAt: number | null, now: number): string {
+  if (updatedAt === null) return "—";
   const s = Math.max(0, now - updatedAt);
   if (s < 90) return `${s}s`;
   if (s < 5400) return `${Math.round(s / 60)}m`;
-  if (s < 172800) return `${Math.round(s / 3600)}h`;
-  return `${Math.round(s / 86400)}d`;
+  return `${Math.round(s / 3600)}h`;
 }
 
-function status(t: MarketToken, now: number): { label: string; cls: string } {
-  if (t.paused) return { label: "paused", cls: "st-paused" };
-  if (t.priceUpdatedAt === null) return { label: "no feed", cls: "st-nofeed" };
-  // Feeds run 24/5 — hours-stale on weekends is by design, not an outage.
-  if (now - t.priceUpdatedAt > 2 * 3600) return { label: "stale 24/5", cls: "st-stale" };
-  return { label: "live", cls: "st-live" };
+/** Thin pool, divergence and "no market" are different refusals — say which. */
+function status(t: MarketToken): { label: string; cls: string } {
+  if (t.priceUsd !== null) return { label: "live", cls: "st-live" };
+  const r = t.refusedReason ?? "";
+  if (/depth|thin|floor/i.test(r)) return { label: "thin pool", cls: "st-paused" };
+  if (/disagree|diverg/i.test(r)) return { label: "sources disagree", cls: "st-paused" };
+  if (/no market/i.test(r)) return { label: "no market", cls: "st-nofeed" };
+  return { label: "no price", cls: "st-nofeed" };
 }
 
 export function MarketTable() {
@@ -79,20 +74,20 @@ export function MarketTable() {
           <tr>
             <th>token</th>
             <th className="num">price</th>
-            <th className="num">feed age</th>
-            <th className="num">24h vol</th>
-            <th className="num">holders</th>
+            <th className="num">pool depth</th>
+            <th className="num">age</th>
+            <th>source</th>
             <th>status</th>
           </tr>
         </thead>
         <tbody>
           {data.tokens.map((t) => {
-            const st = status(t, now);
+            const st = status(t);
             return (
               <tr key={t.address}>
                 <td>
                   <span className="tok">
-                    {/* No logo source wired in for v0 (see market.ts) — hidden until it 404s or is simply absent */}
+                    {/* No logo source wired in (see market.ts) — hidden until it 404s or is simply absent */}
                     <img
                       className="tok-logo"
                       src={t.logo ?? undefined}
@@ -103,15 +98,17 @@ export function MarketTable() {
                     />
                     <b className="mono">{t.symbol}</b>
                     <span className="tok-name">{t.name}</span>
-                    {t.kind === "etf" && <span className="tok-etf mono">ETF</span>}
+                    {t.kind === "custom" && <span className="tok-etf mono">yours</span>}
                   </span>
                 </td>
-                <td className="num mono">${fmtPrice(t.priceUsd)}</td>
-                <td className="num mono dim">{feedAge(t.priceUpdatedAt, now)}</td>
-                <td className="num mono">{fmtCompact(t.volume24hUsd)}</td>
-                <td className="num mono dim">{fmtCompact(t.holders)}</td>
+                <td className="num mono">{t.priceUsd === null ? "—" : `${fmtUsdPrice(t.priceUsd)}`}</td>
+                <td className="num mono">{t.liquidityUsd === null ? "—" : `${fmtCompact(t.liquidityUsd)}`}</td>
+                <td className="num mono dim">{age(t.priceUpdatedAt, now)}</td>
+                <td className="mono dim" title={t.detail ?? undefined}>
+                  {t.source ?? "—"}
+                </td>
                 <td>
-                  <span className={`st ${st.cls}`} title={t.refusedReason ?? undefined}>
+                  <span className={`st ${st.cls}`} title={t.refusedReason ?? t.detail ?? undefined}>
                     {st.label}
                   </span>
                 </td>
@@ -120,6 +117,16 @@ export function MarketTable() {
           })}
         </tbody>
       </table>
+      {data.failed && (
+        <div className="market-empty mono">price sources unreachable right now — nothing below is priced.</div>
+      )}
+      {!data.failed && data.tokens.some((t) => t.priceUsd === null) && (
+        <div className="dim mono" style={{ fontSize: 11, padding: "8px 2px" }}>
+          A token is left unpriced (not guessed at) when its deepest pool holds under{" "}
+          ${data.minLiquidityUsd.toLocaleString("en-US")}, or when DexScreener and Jupiter disagree.
+          Hover a status for the exact reason.
+        </div>
+      )}
     </div>
   );
 }

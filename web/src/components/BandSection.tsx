@@ -2,11 +2,11 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { formatUnits } from "viem";
-import { USDT_DECIMALS, bscTestnet, explorerFor } from "@warden/core";
+import { SOLANA_DEVNET, explorerAddressUrl } from "@warden/core";
 import type { AgentStatus } from "@/app/api/grants/route";
 import type { FeedResponse } from "@/app/api/feed/route";
-import { clearGrant } from "@/lib/session";
+import { discardGrant } from "@/lib/session";
+import { fmtQty, lamportsToSol, shortAddr, usdcToNumber } from "@/lib/format";
 import { DemoBand } from "./DemoBand";
 import { LogoMark } from "./Logo";
 
@@ -37,10 +37,6 @@ function countdown(expiresAt: number): string {
   const d = Math.floor(s / 86400);
   const h = Math.floor((s % 86400) / 3600);
   return d > 0 ? `${d}d ${h}h` : `${h}h ${Math.floor((s % 3600) / 60)}m`;
-}
-
-function short(a: string): string {
-  return `${a.slice(0, 6)}…${a.slice(-4)}`;
 }
 
 export function BandSection() {
@@ -79,8 +75,7 @@ export function BandSection() {
   }, []);
 
   async function discard() {
-    await fetch("/api/grants", { method: "DELETE" }).catch(() => {});
-    clearGrant();
+    await discardGrant().catch(() => {});
     setStatus({ exists: false });
   }
 
@@ -100,23 +95,24 @@ export function BandSection() {
           <li>
             <span className="start-n">1</span>
             <div>
-              <b>Create your agent&apos;s wallet.</b> warden makes the keys and hands them to you —
-              nothing to connect, no sign-up. You set the spending limits.
+              <b>Create your agent&apos;s wallet.</b> warden generates a fresh Solana keypair on this
+              machine — nothing to connect, no sign-up. You set the spending limits and back up the key.
             </div>
           </li>
           <li>
             <span className="start-n">2</span>
             <div>
               <b>It starts trading on paper — instantly.</b> Real market prices, pretend money. Watch
-              your agent work before risking a cent.
+              your agent work before risking a cent. Live trading is <b>OFF</b> until you flip it.
             </div>
           </li>
           <li>
             <span className="start-n">3</span>
             <div>
-              <b>Go live when you&apos;re ready.</b> That means a <b>mainnet</b> wallet, one key in
-              Settings, and real BNB + USDT in your agent&apos;s account — same agent, same limits. A
-              testnet wallet stays practice no matter what you send it.
+              <b>Go live when you&apos;re ready.</b> That means a <b>mainnet</b> wallet funded with a
+              little SOL (fees) and some USDC (trading capital), plus the live-trading switch in
+              Settings. The most it can ever lose is what you send it — fund only what you can afford
+              to lose. A devnet wallet stays practice.
             </div>
           </li>
         </ol>
@@ -139,23 +135,19 @@ export function BandSection() {
   const workerAlive = status.workerAliveAt != null && now - status.workerAliveAt < 90;
   const state = expired ? "expired" : workerAlive ? "active" : "armed";
   const paper = status.mode === "paper";
+  const live = status.mode === "live";
 
-  // In paper mode the on-chain balances are 0; the real book is the equity
-  // ledger the worker writes each tick (cash/vault come straight from it).
+  // In paper mode the paper book is the real ledger the worker writes each tick;
+  // the wallet's own on-chain balances are shown separately so funding is visible.
   const lastEq = feed?.equity?.[feed.equity.length - 1];
-  const eth = paper ? 0 : status.balances ? Number(formatUnits(BigInt(status.balances.ethWei), 18)) : 0;
-  const cash = paper
-    ? lastEq?.cash_usdg ?? 0
-    : status.balances ? Number(formatUnits(BigInt(status.balances.cashUsdg), USDT_DECIMALS)) : 0;
-  const vault = paper
-    ? lastEq?.vault_usdg ?? 0
-    : status.balances ? Number(formatUnits(BigInt(status.balances.vaultUsdg), USDT_DECIMALS)) : 0;
+  const bal = status.balances;
+  const walletSol = bal ? lamportsToSol(bal.lamports) : null;
+  const walletUsdc = bal ? usdcToNumber(bal.cashUsdg) : null;
+  const cash = paper ? (lastEq?.cash_usdg ?? 0) : (walletUsdc ?? 0);
 
-  // Testnet reality: the token registry is mainnet-only, so on-chain reads on
-  // BSC testnet return 0 no matter how much faucet USDT you sent. A bare "0.00"
-  // reads as lost funds — say what's actually happening instead.
-  const testnet = g.chainId === bscTestnet.id;
-  const balancesUnread = testnet && !paper;
+  // Devnet reality: Jupiter has no devnet market, so a devnet agent only ever
+  // runs the paper book — whatever you send it.
+  const devnet = g.chainId === SOLANA_DEVNET;
   // The paper book only exists once the worker has written its first equity row.
   const paperPending = paper && !lastEq;
 
@@ -172,13 +164,18 @@ export function BandSection() {
         <div>
           <div className="agent-name">
             {feed?.agent?.name ?? "Warden"}
-            {paper && <span className="paper-badge mono">📜 paper</span>}
+            {paper && <span className="paper-badge mono">📜 PAPER</span>}
+            {live && (
+              <span className="paper-badge mono" style={{ color: "var(--red)", borderColor: "var(--red)" }}>
+                🔴 LIVE
+              </span>
+            )}
           </div>
           <div className="agent-strategy">
             {feed?.agent
               ? `${feed.agent.strategy} · ${feed.agent.basket.join(" ")}`
               : "…"}{" "}
-            · {g.chainId === bscTestnet.id ? "testnet" : "mainnet"} {g.chainId}
+            · {devnet ? "devnet" : "mainnet"}
           </div>
         </div>
         <div className="agent-status">
@@ -189,39 +186,35 @@ export function BandSection() {
 
       {paper && (
         <div className="paper-note mono">
-          fills simulate at live oracle prices · nothing signs · add a Pimlico key in{" "}
-          <Link href="/settings">settings</Link> to trade live
+          fills simulate at live market prices · nothing signs · live trading is a separate,
+          deliberate switch in <Link href="/settings">settings</Link>
         </div>
       )}
 
-      {testnet && (
+      {devnet && (
         <div className="paper-note mono">
-          testnet = <b>practice</b>. Funds you send here are <b>never used and never shown</b> —
-          warden only knows mainnet token addresses, so a funded testnet balance reads 0. Swaps
-          only simulate. For real trades: switch to mainnet, add a bundler key in{" "}
-          <Link href="/settings">settings</Link>, and fund the smart account.
+          devnet = <b>practice</b>. Jupiter has no devnet market, so this agent only ever runs the
+          paper book — even with live trading on. For real trades, create a <b>mainnet</b> wallet and
+          fund it.
         </div>
+      )}
+
+      {status.balancesError && (
+        <div className="worker-down mono">● couldn&apos;t read the wallet&apos;s balances ({status.balancesError}) — not zero, just unknown</div>
       )}
 
       <div className="real-balances mono">
-        {!paper && !balancesUnread && (
-          <span>
-            <b>{eth.toFixed(4)}</b> BNB
-          </span>
-        )}
-        {balancesUnread ? (
-          <span className="dim">on-chain balances aren&apos;t read on testnet — see above</span>
-        ) : paperPending ? (
+        {paperPending ? (
           <span className="dim">paper book opens on the first tick</span>
         ) : (
-          <>
-            <span>
-              <b>{cash.toFixed(2)}</b> {paper ? "USDT paper cash" : "USDT cash"}
-            </span>
-            <span>
-              <b>{vault.toFixed(2)}</b> USDT in vault
-            </span>
-          </>
+          <span>
+            <b>{cash.toFixed(2)}</b> {paper ? "USDC paper cash" : "USDC cash"}
+          </span>
+        )}
+        {walletSol !== null && walletUsdc !== null && (
+          <span className={paper ? "dim" : undefined} title="what the wallet actually holds on-chain">
+            wallet: <b>{walletSol.toFixed(4)}</b> SOL{paper ? ` · ${walletUsdc.toFixed(2)} USDC` : ""}
+          </span>
         )}
         {(() => {
           const series = (feed?.equity ?? []).map((p) => p.equity_usdg);
@@ -243,27 +236,21 @@ export function BandSection() {
       {(feed?.positions ?? []).length > 0 && (
         <div className="positions mono">
           {feed!.positions.map((p) => {
-            const shares =
-              (Number(BigInt(p.raw_balance) / 10n ** 9n) / 1e9) *
-              (Number(BigInt(p.ui_multiplier) / 10n ** 9n) / 1e9);
             return (
               <span key={p.symbol} className="position">
-                <b>{shares.toFixed(4)}</b> {p.symbol}
+                <b>{p.qty === null ? "?" : fmtQty(p.qty)}</b> {p.symbol}
                 <span className="dim">
                   {" "}
                   ${p.value_usdg.toFixed(2)}
-                  {p.price_stale ? " · px 24/5" : ""}
-                  {/* A PancakeSwap TWAP passed the depth and divergence guards, but it
-                      isn't a Chainlink feed — say which one you're looking at. */}
-                  {p.price_source === "pool" ? (
-                    <span
-                      className="px-pool"
-                      title="valued from a PancakeSwap time-averaged price, not a Chainlink feed — it passed the depth and divergence checks, but it's a thinner claim"
-                    >
-                      {" "}
-                      · pool px
-                    </span>
-                  ) : null}
+                  {p.price_stale ? " · px stale" : ""}
+                  {/* Say which source valued it — DexScreener is the primary, Jupiter the cross-check. */}
+                  <span
+                    className="px-pool"
+                    title="valued from the deepest DexScreener pool (cross-checked against Jupiter) — it passed the depth and divergence checks"
+                  >
+                    {" "}
+                    · px {p.price_source}
+                  </span>
                 </span>
               </span>
             );
@@ -272,53 +259,40 @@ export function BandSection() {
       )}
 
       <div className="caps">
-        <span className="cap">max <b>{g.caps.perTradeUsdg} USDT</b>/trade</span>
-        <span className="cap"><b>{g.caps.dailyUsdg} USDT</b>/day</span>
+        <span className="cap">max <b>{g.caps.perTradeUsdg} USDC</b>/trade</span>
+        <span className="cap"><b>{g.caps.dailyUsdg} USDC</b>/day</span>
         <span className="cap"><b>{g.caps.maxOpsPerDay}</b> ops/day</span>
         <span className="cap">breaker <b>{g.caps.maxDrawdownPct}%</b></span>
-        <span className="cap">key dies in <b>{countdown(g.expiresAt)}</b></span>
+        <span className="cap">grant expires in <b>{countdown(g.expiresAt)}</b></span>
         {feed?.financials && feed.financials.hwm_usdg > 0 && (
           <span className="cap">
             hwm <b>{feed.financials.hwm_usdg.toFixed(2)}</b> · fee accrued{" "}
-            <b>{feed.financials.accrued_fee_usdg.toFixed(2)} USDT</b>
+            <b>{feed.financials.accrued_fee_usdg.toFixed(2)} USDC</b>
           </span>
         )}
       </div>
 
       <div className="real-meta mono">
-        <a
-          href={`${explorerFor(g.chainId)}/address/${g.smartAccount}`}
-          target="_blank"
-          rel="noreferrer"
-        >
-          account {short(g.smartAccount)}
+        <a href={explorerAddressUrl(g.chainId, g.wallet)} target="_blank" rel="noreferrer" title={g.wallet}>
+          agent wallet {shortAddr(g.wallet)}
         </a>
-        <a
-          href={`${explorerFor(g.chainId)}/address/${g.sessionKeyAddress}`}
-          target="_blank"
-          rel="noreferrer"
-        >
-          session key {short(g.sessionKeyAddress)}
-        </a>
-        <a
-          href={`${explorerFor(g.chainId)}/address/${g.owner}`}
-          target="_blank"
-          rel="noreferrer"
-        >
-          owner {short(g.owner)}
-        </a>
+        {(g.withdrawalAddresses ?? []).length > 0 && (
+          <span className="dim">
+            {g.withdrawalAddresses!.length} withdrawal address{g.withdrawalAddresses!.length === 1 ? "" : "es"} registered
+          </span>
+        )}
       </div>
 
       {state === "armed" && (
         <div className="real-hint mono">
-          wall is up — run <b>warden start</b>, add a bundler URL in{" "}
-          <Link href="/settings">settings</Link>, and fund the account to go active
+          grant armed — run <b>warden start</b> to go active. To trade live, fund the wallet and turn on
+          live trading in <Link href="/settings">settings</Link>.
         </div>
       )}
 
       <div className="agent-actions">
         <button className="btn-kill" onClick={discard}>
-          discard grant (local)
+          stop this agent (key stays archived)
         </button>
       </div>
     </div>

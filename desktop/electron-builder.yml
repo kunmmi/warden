@@ -15,7 +15,7 @@ directories:
   output: dist
   buildResources: build
 
-# Ship the app + everything under node_modules (warden, next, tsx, viem, …).
+# Ship the app + everything under node_modules (warden, next, tsx, @solana/web3.js, …).
 # The prebuilt dashboard (warden/web/.next) and the worker source ride along.
 files:
   - main.js

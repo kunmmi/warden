@@ -26,7 +26,7 @@ export function TokenCA() {
     return (
       <div className="token-ca">
         <span className="token-ca-label">
-          <b>$WARDEN</b> token · BNB Smart Chain
+          <b>$WARDEN</b> token · BEP-20 on BNB Chain (not required)
         </span>
         <span className="token-ca-addr" style={{ opacity: 0.7 }}>
           not deployed yet — check back at launch
@@ -38,7 +38,7 @@ export function TokenCA() {
   return (
     <div className="token-ca">
       <span className="token-ca-label">
-        <b>$WARDEN</b> token · BNB Smart Chain
+        <b>$WARDEN</b> token · BEP-20 on BNB Chain (not required)
       </span>
       <code className="token-ca-addr" title={WARDEN_TOKEN_ADDRESS}>{WARDEN_TOKEN_ADDRESS}</code>
       <button type="button" className="token-ca-btn" onClick={copy}>

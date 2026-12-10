@@ -1,37 +1,28 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { bscChain } from "@warden/core";
+import type { ChainInfo } from "@/app/api/chain/route";
 
-const RPC = bscChain.rpcUrls.default.http[0];
-
-async function rpc(method: string): Promise<string | null> {
-  try {
-    const res = await fetch(RPC, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: [] }),
-    });
-    const j = await res.json();
-    return typeof j.result === "string" ? j.result : null;
-  } catch {
-    return null;
-  }
-}
-
+/** Slot + recent priority fee, read through the dashboard's own server (keeps RPC keys off the page). */
 export function ChainStats() {
-  const [block, setBlock] = useState<string>("—");
-  const [gas, setGas] = useState<string>("—");
+  const [slot, setSlot] = useState<string>("—");
+  const [fee, setFee] = useState<string>("—");
 
   useEffect(() => {
     let alive = true;
     const tick = async () => {
-      const [b, g] = await Promise.all([rpc("eth_blockNumber"), rpc("eth_gasPrice")]);
-      if (!alive) return;
-      if (b) setBlock(parseInt(b, 16).toLocaleString());
-      if (g) setGas(`${(parseInt(g, 16) / 1e9).toFixed(3)} gwei`);
+      try {
+        const r = await fetch("/api/chain", { cache: "no-store" });
+        if (!r.ok) return;
+        const j = (await r.json()) as ChainInfo;
+        if (!alive) return;
+        if (j.slot !== null) setSlot(j.slot.toLocaleString("en-US"));
+        if (j.priorityFeeMicroLamports !== null) setFee(`${j.priorityFeeMicroLamports.toLocaleString("en-US")} µ◎/CU`);
+      } catch {
+        /* keep the last reading */
+      }
     };
-    tick();
+    void tick();
     const id = setInterval(tick, 15_000);
     return () => {
       alive = false;
@@ -42,10 +33,10 @@ export function ChainStats() {
   return (
     <div className="topstats">
       <span>
-        block <b>{block}</b>
+        slot <b>{slot}</b>
       </span>
-      <span>
-        gas <b>{gas}</b>
+      <span title="median recent prioritization fee, micro-lamports per compute unit">
+        prio fee <b>{fee}</b>
       </span>
     </div>
   );

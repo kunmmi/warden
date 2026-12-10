@@ -2,23 +2,23 @@
    Fonts: Bricolage Grotesque (display) · Inter (text) · JetBrains Mono (code), all OFL. */
 
 :root {
-  --bg: #070a08;
-  --bg-1: #0b0f0c;
-  --bg-2: #10160f; /* card */
-  --bg-3: #182018;
-  --border: #202a22;
-  --border-soft: #19211b;
-  --line: #2a352c;
+  --bg: #080b10;
+  --bg-1: #0d1117;
+  --bg-2: #121821; /* card */
+  --bg-3: #19202b;
+  --border: #222a37;
+  --border-soft: #1a212c;
+  --line: #2c3646;
 
-  --text: #edf2ec;
-  --text-2: #c3cec4;
-  --text-dim: #8b9a8e;
-  --text-faint: #566258;
+  --text: #eef1f6;
+  --text-2: #c3cad6;
+  --text-dim: #8a95a8;
+  --text-faint: #64708a;
 
-  --lime: #b6e226;
-  --lime-2: #cbf24a;
+  --lime: #34d3a6;
+  --lime-2: #6ee7c3;
   --green: #3ad884;
-  --gold: #eab308;
+  --gold: #e0b341;
   --red: #ef5a5a;
 
   --maxw: 1200px;
@@ -43,7 +43,7 @@ body {
   overflow-x: hidden;
 }
 a { color: inherit; text-decoration: none; }
-::selection { background: color-mix(in srgb, var(--lime) 32%, transparent); color: #0a1400; }
+::selection { background: color-mix(in srgb, var(--lime) 32%, transparent); color: #04130d; }
 
 h1, h2, h3, h4, .display { font-family: var(--font-display); font-weight: 700; letter-spacing: -0.025em; }
 
@@ -55,19 +55,19 @@ h1, h2, h3, h4, .display { font-family: var(--font-display); font-weight: 700; l
   position: fixed; inset: 0; z-index: -3; pointer-events: none;
   background:
     /* diagonal light sweep across a dark surface */
-    linear-gradient(118deg, transparent 22%, rgba(188,200,190,0.05) 46%, rgba(206,218,208,0.09) 55%, rgba(150,162,152,0.03) 64%, transparent 82%),
+    linear-gradient(118deg, transparent 22%, rgba(170,190,220,0.05) 46%, rgba(185,205,235,0.09) 55%, rgba(110,140,180,0.03) 64%, transparent 82%),
     /* soft studio key light, high centre */
-    radial-gradient(120% 72% at 50% 20%, rgba(176,188,176,0.16), rgba(52,60,54,0.06) 40%, transparent 66%),
+    radial-gradient(120% 72% at 50% 20%, rgba(120,160,200,0.16), rgba(30,45,70,0.06) 40%, transparent 66%),
     /* fill light off to the right */
-    radial-gradient(52% 42% at 82% 10%, rgba(206,220,206,0.07), transparent 72%),
+    radial-gradient(52% 42% at 82% 10%, rgba(139,108,240,0.07), transparent 72%),
     /* vignette + base */
     radial-gradient(120% 120% at 50% 42%, transparent 52%, rgba(0,0,0,0.5) 100%),
-    linear-gradient(180deg, #0c110d 0%, var(--bg) 58%);
+    linear-gradient(180deg, #0b0f15 0%, var(--bg) 58%);
 }
 /* halftone dots — the printed-poster texture over the whole upper canvas */
 .halftone {
   position: fixed; inset: 0; z-index: -2; pointer-events: none;
-  background-image: radial-gradient(rgba(233,242,236,0.06) 0.9px, transparent 1.35px);
+  background-image: radial-gradient(rgba(225,235,250,0.06) 0.9px, transparent 1.35px);
   background-size: 3.5px 3.5px;
   -webkit-mask-image: radial-gradient(95% 78% at 50% 26%, #000, transparent 88%);
   mask-image: radial-gradient(95% 78% at 50% 26%, #000, transparent 88%);
@@ -127,7 +127,7 @@ h1, h2, h3, h4, .display { font-family: var(--font-display); font-weight: 700; l
 /* primary — warm off-white face, near-black inverted chip with a light arrow */
 .btn-primary { background: #e8e8e2; color: #0a0d0b; }
 .btn-primary:hover { background: #fff; transform: translateY(-1px); }
-.btn-primary .box { background: #0b0f0c; }
+.btn-primary .box { background: #0d1117; }
 .btn-primary .box svg { color: #e8e8e2; }
 
 /* ghost — hairline outline, faint light chip */

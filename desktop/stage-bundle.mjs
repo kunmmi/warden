@@ -30,7 +30,7 @@
  * first be something we deliberately publish.
  *
  * The one thing the tarball lacks is warden's own node_modules (next, tsx,
- * viem) — npm never packs dependencies. Those come back as a junction to the
+ * @solana/web3.js) — npm never packs dependencies. Those come back as a junction to the
  * repo's node_modules, which electron-builder dereferences exactly as it did
  * the original symlink. Same bytes as before for the parts that matter.
  */

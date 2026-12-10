@@ -1,5 +1,5 @@
 /**
- * Settings API — the web UI's write path to .data/settings.json, which the
+ * Settings API — the web UI's write path to ~/.warden/settings.json, which the
  * worker re-reads every tick.
  *
  * Secrets NEVER travel back to the browser: GET returns { set, hint } for
@@ -11,11 +11,13 @@
 import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { NextResponse } from "next/server";
 import { homePaths, wardenHome } from "@/lib/home";
+import { LIVE_CONFIRM_PHRASE, isLiveConfirm } from "@/lib/live-confirm";
 import {
   LLM_PROVIDER_IDS,
   LLM_PROVIDERS,
   SECRET_SETTING_KEYS,
   SETTINGS_DEFAULTS,
+  type SecretSettingKey,
   STOCK_TOKENS,
   isValidCustomToken,
   type LlmProviderInfo,
@@ -32,26 +34,18 @@ export interface SecretView {
   hint: string | null;
 }
 
-export interface SettingsView {
-  // secrets, masked
-  bundlerApiKey: SecretView;
-  groqApiKey: SecretView;
-  anthropicApiKey: SecretView;
-  llmApiKey: SecretView;
-  rialtoApiKey: SecretView;
-  telegramBotToken: SecretView;
-  telegramTranscribeKey: SecretView;
-  virtualsApiKey: SecretView;
-  bitqueryApiKey: SecretView;
-  gatewayToken: SecretView;
+/** Every secret setting, masked: { set, hint } only — the value never leaves the server. */
+export type SecretViews = Record<SecretSettingKey, SecretView>;
+
+export type SettingsView = SecretViews & {
   // everything else, verbatim (undefined = using env/default)
-  values: Omit<WardenSettings, "bundlerApiKey" | "groqApiKey" | "anthropicApiKey" | "llmApiKey" | "rialtoApiKey" | "telegramBotToken" | "telegramTranscribeKey" | "virtualsApiKey" | "bitqueryApiKey" | "gatewayToken">;
+  values: Omit<WardenSettings, SecretSettingKey>;
   defaults: typeof SETTINGS_DEFAULTS;
   knownSymbols: string[];
   strategies: { builtin: string[]; custom: string[] };
   /** The AI providers the brain can run on — powers the Settings picker. */
   llmProviders: LlmProviderInfo[];
-}
+};
 
 const STRATEGIES_DIR = homePaths.strategies();
 // Builtin strategies, free and selectable. Mirrors worker/src/strategies/registry.ts.
@@ -88,8 +82,8 @@ function mask(value: string | undefined): SecretView {
  * (a unicode marker can get mangled across clients and defeat the keep-guard). */
 const REDACT_MARK = "[key hidden]";
 /**
- * Bundler/RPC URLs routinely embed an API key (Pimlico: ?apikey=…; Alchemy:
- * /v2/<KEY> in the path). Never return them verbatim — show scheme+host so the
+ * RPC URLs routinely embed an API key (Helius: ?api-key=…; QuickNode/Alchemy:
+ * the key in the path). Never return them verbatim — show scheme+host so the
  * user recognizes the provider, hide the rest behind the sentinel. The PUT
  * handler treats an incoming value carrying the sentinel as "keep", so this
  * round-trips safely (and the UI shows it as a placeholder, not an editable value).
@@ -106,26 +100,23 @@ function redactUrl(u: unknown): string | undefined {
 
 export async function GET() {
   const stored = await readStored();
-  const { bundlerApiKey, groqApiKey, anthropicApiKey, llmApiKey, rialtoApiKey, telegramBotToken, telegramTranscribeKey, virtualsApiKey, bitqueryApiKey, gatewayToken, ...values } = stored;
+  // Peel every secret off the stored object (SECRET_SETTING_KEYS is the single
+  // source of truth) — only { set, hint } for each goes back to the browser.
+  const values: Record<string, unknown> = { ...stored };
+  const masks = {} as SecretViews;
+  for (const key of SECRET_SETTING_KEYS) {
+    masks[key] = mask(stored[key]);
+    delete values[key];
+  }
   // These URL fields can embed API keys — redact before they leave the server.
   const safeValues = {
-    ...values,
-    bundlerUrl: redactUrl(values.bundlerUrl),
-    rpcMainnet: redactUrl(values.rpcMainnet),
-    rpcTestnet: redactUrl(values.rpcTestnet),
-    telegramTranscribeBase: redactUrl(values.telegramTranscribeBase),
+    ...(values as SettingsView["values"]),
+    rpcMainnet: redactUrl(stored.rpcMainnet),
+    rpcDevnet: redactUrl(stored.rpcDevnet),
+    telegramTranscribeBase: redactUrl(stored.telegramTranscribeBase),
   };
   const view: SettingsView = {
-    bundlerApiKey: mask(bundlerApiKey),
-    groqApiKey: mask(groqApiKey),
-    anthropicApiKey: mask(anthropicApiKey),
-    llmApiKey: mask(llmApiKey),
-    rialtoApiKey: mask(rialtoApiKey),
-    telegramBotToken: mask(telegramBotToken),
-    telegramTranscribeKey: mask(telegramTranscribeKey),
-    virtualsApiKey: mask(virtualsApiKey),
-    bitqueryApiKey: mask(bitqueryApiKey),
-    gatewayToken: mask(gatewayToken),
+    ...masks,
     values: safeValues,
     defaults: SETTINGS_DEFAULTS,
     knownSymbols: STOCK_TOKENS.map((t) => t.symbol),
@@ -136,9 +127,14 @@ export async function GET() {
 }
 
 const KNOWN_SYMBOLS = new Set(STOCK_TOKENS.map((t) => t.symbol));
-const URL_FIELDS = ["bundlerUrl", "rpcMainnet", "rpcTestnet"] as const;
+const URL_FIELDS = ["rpcMainnet", "rpcDevnet"] as const;
 const NUM_FIELDS: Record<string, [number, number]> = {
   slippageBps: [1, 5_000],
+  // Micro-lamports per compute unit. 0 = let Jupiter pick. The cap stops a typo
+  // from turning every swap into an expensive one.
+  priorityFeeMicroLamports: [0, 10_000_000],
+  // Refuse a swap whose quoted price impact exceeds this.
+  maxPriceImpactBps: [1, 5_000],
   perfFeeBps: [0, 5_000],
   tickSeconds: [15, 3_600],
   buyPerTickUsdg: [1, 100_000],
@@ -171,7 +167,6 @@ const BOOL_FIELDS = [
   "telegramPcControlEnabled",
   "telegramAgentEnabled",
   "telegramAgentAutoShell",
-  "virtualsEnabled",
   "scoutEnabled",
   "discoveryEnabled",
 ] as const;
@@ -252,16 +247,17 @@ export async function PUT(req: Request) {
     } else if (!Array.isArray(v)) {
       errors.push("customTokens: must be a list");
     } else if (v.length > 50) {
-      errors.push("customTokens: at most 50 tokens (each costs an on-chain read every tick)");
+      errors.push("customTokens: at most 50 tokens (each costs a price lookup every tick)");
     } else {
       const clean: { symbol: string; address: string; decimals: number }[] = [];
       const seen = new Set<string>();
       for (const [i, raw] of v.entries()) {
         if (!isValidCustomToken(raw)) {
-          errors.push(`customTokens[${i}]: needs a symbol, a 0x address and decimals`);
+          errors.push(`customTokens[${i}]: needs a symbol, a base58 mint address and decimals (0–18)`);
           continue;
         }
-        const key = raw.address.toLowerCase();
+        // Base58 is case-sensitive: compare exactly, never fold case.
+        const key = raw.address;
         if (seen.has(key)) {
           errors.push(`customTokens[${i}]: duplicate address ${raw.address}`);
           continue;
@@ -289,25 +285,11 @@ export async function PUT(req: Request) {
   if ("swapVenue" in body) {
     const v = body.swapVenue;
     if (v === "" || v === null || v === undefined) setOrClear("swapVenue", undefined);
-    else if (v === "pancakeswap") setOrClear("swapVenue", v as WardenSettings["swapVenue"]);
+    else if (v === "jupiter") setOrClear("swapVenue", v as WardenSettings["swapVenue"]);
     else errors.push("swapVenue: unknown venue");
   }
 
   // ── strings with light validation ──────────────────────────────────────
-  if ("breakerAddress" in body) {
-    const v = body.breakerAddress;
-    if (v === "" || v === null || v === undefined) setOrClear("breakerAddress", undefined);
-    else if (typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v.trim()))
-      setOrClear("breakerAddress", v.trim());
-    else errors.push("breakerAddress: must be a 0x… address");
-  }
-  if ("rialtoApiKeyHeader" in body) {
-    const v = body.rialtoApiKeyHeader;
-    if (v === "" || v === null || v === undefined) setOrClear("rialtoApiKeyHeader", undefined);
-    else if (typeof v === "string" && /^[A-Za-z0-9-]{1,64}$/.test(v.trim()))
-      setOrClear("rialtoApiKeyHeader", v.trim());
-    else errors.push("rialtoApiKeyHeader: must be a plain header name");
-  }
   if ("llmModel" in body) {
     const v = body.llmModel;
     if (v === "" || v === null || v === undefined) setOrClear("llmModel", undefined);
@@ -370,6 +352,30 @@ export async function PUT(req: Request) {
     if (v === null || v === undefined) setOrClear(key, undefined);
     else if (typeof v === "boolean") setOrClear(key, v as never);
     else errors.push(`${key}: must be true or false`);
+  }
+
+  // ── LIVE TRADING: the master switch ────────────────────────────────────
+  // The one setting that lets the worker sign real swaps. Turning it OFF is
+  // always allowed and needs nothing. Turning it ON must be deliberate, so the
+  // request has to carry the typed phrase — a stray PUT, a script, or a page
+  // that merely echoes settings back cannot flip it. Enforced HERE, not just in
+  // the UI, because this endpoint is the only thing between a webpage and it.
+  if ("liveTradingEnabled" in body) {
+    const v = body.liveTradingEnabled;
+    if (v === null || v === undefined || v === false) {
+      setOrClear("liveTradingEnabled", v === false ? false : undefined);
+    } else if (v === true) {
+      const confirm = (body as { liveTradingConfirm?: unknown }).liveTradingConfirm;
+      if (stored.liveTradingEnabled === true) {
+        /* already on — nothing is being newly enabled */
+      } else if (isLiveConfirm(confirm)) {
+        setOrClear("liveTradingEnabled", true);
+      } else {
+        errors.push(`liveTradingEnabled: turning live trading on requires typing "${LIVE_CONFIRM_PHRASE}"`);
+      }
+    } else {
+      errors.push("liveTradingEnabled: must be true or false");
+    }
   }
 
   // ── telegram allowlist (numeric chat IDs) ───────────────────────────────
@@ -436,7 +442,7 @@ export async function PUT(req: Request) {
   if (errors.length > 0) return NextResponse.json({ errors }, { status: 400 });
 
   await mkdir(DATA_DIR, { recursive: true });
-  // settings.json holds plaintext API keys (bundler/Groq/Anthropic/Telegram/…) —
+  // settings.json holds plaintext API keys (Jupiter/Groq/Anthropic/Telegram/…) —
   // owner-only perms (0600), not the default world-readable 0644.
   await writeFile(SETTINGS_FILE, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
   await chmod(SETTINGS_FILE, 0o600).catch(() => {});

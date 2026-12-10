@@ -4,10 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { LogoMark } from "@/components/Logo";
 import type { ScoreboardAgent, ScoreboardResponse } from "@/app/api/scoreboard/route";
-
-function short(a: string): string {
-  return `${a.slice(0, 6)}…${a.slice(-4)}`;
-}
+import { shortAddr } from "@/lib/format";
 
 function EquityCurve({ points }: { points: number[] }) {
   if (points.length < 2) return <span className="dim mono">no history yet</span>;
@@ -38,7 +35,7 @@ function AgentRow({ a }: { a: ScoreboardAgent }) {
         <div>
           <div className="agent-name">{a.name}</div>
           <div className="agent-strategy mono">
-            {short(a.smart_account)} · chain {a.chain_id}
+            {shortAddr(a.smart_account)} · {a.chain_id === 103 ? "Solana devnet" : "Solana"}
           </div>
         </div>
         <div className="agent-status">
@@ -66,7 +63,7 @@ function AgentRow({ a }: { a: ScoreboardAgent }) {
           hwm <b>{a.hwm_usdg.toFixed(2)}</b>
         </span>
         <span>
-          fees accrued <b>{a.accrued_fee_usdg.toFixed(2)} USDG</b>
+          fees accrued <b>{a.accrued_fee_usdg.toFixed(2)} USDC</b>
         </span>
       </div>
 
@@ -78,14 +75,19 @@ function AgentRow({ a }: { a: ScoreboardAgent }) {
           <b>{a.trades.rejected}</b> rejected by policy
         </span>
         <span className="cap">
-          <b>{a.trades.reverted}</b> reverted
+          <b>{a.trades.reverted}</b> failed
         </span>
+        {a.trades.paper > 0 && (
+          <span className="cap">
+            <b>{a.trades.paper}</b> paper fills
+          </span>
+        )}
         <span className="cap">
-          volume <b>{a.trades.volume_usdg.toFixed(2)} USDG</b>
+          volume <b>{a.trades.volume_usdg.toFixed(2)} USDC</b>
         </span>
         {a.caps.perTradeUsdg != null && (
           <span className="cap">
-            wall: <b>{a.caps.perTradeUsdg}</b>/trade · <b>{a.caps.dailyUsdg}</b>/day ·{" "}
+            caps: <b>{a.caps.perTradeUsdg}</b>/trade · <b>{a.caps.dailyUsdg}</b>/day ·{" "}
             <b>{a.caps.maxDrawdownPct}%</b> breaker
           </span>
         )}

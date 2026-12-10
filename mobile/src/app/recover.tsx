@@ -1,80 +1,76 @@
 import { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { router } from "expo-router";
-import { formatEther, isAddress, type Address } from "viem";
-import { bscChain } from "@warden/core";
-import { planRecovery, recoverFunds, type RecoverPlan } from "@warden/recover";
-import { accountFromMnemonic, privateKeyFromMnemonic, validateMnemonic } from "@/crypto/mnemonic";
+import { SOLANA_DERIVATION_PATH, agentFromMnemonic, secretKeyFromMnemonic, validateMnemonic } from "@/crypto/mnemonic";
 import { forgetOwner, readOwner, writeOwner } from "@/crypto/keystore";
 import { readGrant } from "@/crypto/grantStore";
-import { EXPLORER, RPC_URL } from "@/net/chainlinks";
+import { addressUrl } from "@/net/chainlinks";
 import { useBottomPad, useTopPad } from "@/ui/insets";
 import { useNoScreenshots } from "@/ui/useNoScreenshots";
 import { C } from "@/ui/tokens";
 
 /**
- * Recovery — restore the key, then sweep the account back to a wallet you control.
+ * Recovery — restore the key, then show or export it so you can move the funds.
  *
  * Reached when the keystore's marker survives but the secret does not, which on
  * Android means the OS destroyed the key because biometric enrolment changed. The
  * module catches that and returns null, indistinguishable from "nothing stored"
  * unless something else remembers — hence the marker. Without this screen the app
- * would decide "first run", generate a fresh key, and strand a funded account.
+ * would decide "first run", generate a fresh key, and strand a funded wallet.
  *
- * The sweep uses worker/src/recover.ts, the same code the CLI and the dashboard
- * run, because this is the operation that moves EVERYTHING at once and a second
- * implementation of it is the last thing anyone needs. It rebuilds the account
- * with the owner key as sudo signer, so it is not bound by the session key's caps
- * — that is the point, and it is also why the confirmation below is deliberate
- * rather than a single tap.
+ * THERE IS NO SWEEP BUTTON, ON PURPOSE. The agent wallet is a plain Solana
+ * keypair — no smart account, no bundler — so "recovering" it means getting the
+ * key (or the phrase) into a wallet you control and moving funds from there. This
+ * phone has no Solana RPC client or transaction builder, and shipping one for the
+ * single operation that moves EVERYTHING at once is the wrong place to be
+ * inventive. The CLI does it too: `warden recover` sweeps the wallet from a
+ * machine with the full toolchain.
+ *
+ * Exporting the key is a deliberate act: the screen says what it grants, and the
+ * secret is only rendered after a second tap.
  */
 
-type Stage = "restore" | "plan" | "sent";
-
-/**
- * Strip query strings out of anything URL-shaped before it reaches the screen.
- *
- * The bundler field's own placeholder is `…/rpc?apikey=…`, and viem embeds the
- * full request URL in its error messages — errors/request.js builds
- * `URL: ${getUrl(url)}` into metaMessages, and getUrl only removes basic-auth
- * userinfo, not the search string. So a failed sweep printed the owner's
- * bundler API key on screen, in a stack of text people paste into chats when
- * asking for help.
- */
-function redact(message: string): string {
-  return message.replace(/(https?:\/\/[^\s]+?)\?[^\s]*/g, "$1?…");
-}
+type Stage = "restore" | "plan";
 
 export default function Recover() {
   const topPad = useTopPad();
   const bottomPad = useBottomPad();
 
   // The restore stage holds a typed recovery phrase in a TextInput and previews
-  // the address it derives. Same protection as the screens that display one.
+  // the address it derives, and the plan stage can display the secret key. Same
+  // protection as the screens that display a phrase.
   useNoScreenshots("recover");
   const [stage, setStage] = useState<Stage>("restore");
   const [phrase, setPhrase] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
 
-  const [plan, setPlan] = useState<RecoverPlan | null>(null);
-  const [expected, setExpected] = useState<Address | null>(null);
-  const [to, setTo] = useState("");
-  const [bundler, setBundler] = useState("");
-  const [txHash, setTxHash] = useState<string | null>(null);
+  const [address, setAddress] = useState<string | null>(null);
+  const [expected, setExpected] = useState<string | null>(null);
+  const [chainId, setChainId] = useState<number | undefined>(undefined);
+  const [secret, setSecret] = useState<string | null>(null);
 
-  // If a grant is still on the device we know which account the phrase SHOULD
-  // control, which turns "wrong key" from a confusing empty sweep into a clear
-  // mismatch error before anything is signed.
+  // If a grant is still on the device we know which wallet the phrase SHOULD
+  // control, which turns "wrong phrase" into a clear mismatch before anything is
+  // exported.
   useEffect(() => {
     void (async () => {
       const g = await readGrant();
-      if (g) setExpected(g.smartAccount as Address);
+      if (g) {
+        setExpected(g.wallet);
+        setChainId(g.chainId);
+      }
       const owner = await readOwner();
-      // Already holding a key? Skip straight to planning — this screen is also
-      // reachable from settings for a deliberate sweep, not only after a loss.
-      if (owner.state === "present") setStage("plan");
+      // Already holding a key? Skip straight to the wallet — this screen is also
+      // reachable from settings for a deliberate export, not only after a loss.
+      if (owner.state === "present") {
+        try {
+          setAddress(agentFromMnemonic(owner.mnemonic).address);
+        } catch {
+          setAddress(null);
+        }
+        setStage("plan");
+      }
     })();
   }, []);
 
@@ -87,6 +83,7 @@ export default function Recover() {
     setBusy(true);
     try {
       await writeOwner(check.mnemonic);
+      setAddress(agentFromMnemonic(check.mnemonic).address);
       setPhrase("");
       setError(null);
       setStage("plan");
@@ -97,10 +94,8 @@ export default function Recover() {
     }
   }, [phrase]);
 
-  const doPlan = useCallback(async () => {
-    setBusy(true);
+  const reveal = useCallback(async () => {
     setError(null);
-    setNote("reading the account…");
     try {
       const owner = await readOwner();
       if (owner.state !== "present") {
@@ -108,58 +103,13 @@ export default function Recover() {
         setStage("restore");
         return;
       }
-      const p = await planRecovery({
-        chain: bscChain,
-        ownerPrivateKey: privateKeyFromMnemonic(owner.mnemonic),
-        rpcUrl: RPC_URL,
-        // Throws a clear "this key controls X, not Y" rather than sweeping the
-        // wrong (probably empty) account.
-        expectedSmartAccount: expected ?? undefined,
-      });
-      setPlan(p);
-    } catch (e) {
-      setError(e instanceof Error ? redact(e.message) : "Couldn't read the account.");
-    } finally {
-      setBusy(false);
-      setNote(null);
+      setSecret(secretKeyFromMnemonic(owner.mnemonic));
+    } catch {
+      setError("Couldn't read the key.");
     }
-  }, [expected]);
+  }, []);
 
-  const sweep = useCallback(async () => {
-    if (!plan) return;
-    if (!isAddress(to)) {
-      setError("Enter the address you want the funds sent to.");
-      return;
-    }
-    if (!bundler.startsWith("http")) {
-      setError("A bundler URL is required — a smart account cannot move funds without one.");
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    setNote("signing and submitting…");
-    try {
-      const owner = await readOwner();
-      if (owner.state !== "present") throw new Error("key unavailable");
-      const res = await recoverFunds({
-        chain: bscChain,
-        ownerPrivateKey: privateKeyFromMnemonic(owner.mnemonic),
-        rpcUrl: RPC_URL,
-        bundlerUrl: bundler.trim(),
-        to: to as Address,
-      });
-      setTxHash(res.txHash);
-      setStage("sent");
-    } catch (e) {
-      setError(e instanceof Error ? redact(e.message) : "The sweep failed.");
-    } finally {
-      setBusy(false);
-      setNote(null);
-    }
-  }, [plan, to, bundler]);
-
-  const hasBalances = (plan?.balances.length ?? 0) > 0;
-  const noGas = plan ? plan.gasWei === 0n : false;
+  const mismatch = expected !== null && address !== null && expected !== address;
 
   return (
     // automaticallyAdjustKeyboardInsets, because this screen does not scroll: its
@@ -179,8 +129,8 @@ export default function Recover() {
             the fingerprint or face setup changed, which wipes anything locked to it.
           </Text>
           <Text style={styles.lede}>
-            <Text style={styles.strong}>Your funds are fine.</Text> They are in the smart account on-chain, not
-            on this phone.
+            <Text style={styles.strong}>Your funds are fine.</Text> They are in the agent&apos;s Solana wallet
+            on-chain, not on this phone — and your recovery phrase re-derives that wallet exactly.
           </Text>
 
           <Text style={styles.label}>Recovery phrase</Text>
@@ -203,7 +153,7 @@ export default function Recover() {
           {(() => {
             const c = validateMnemonic(phrase);
             return c.ok ? (
-              <Text style={styles.preview}>owner {accountFromMnemonic(c.mnemonic).address}</Text>
+              <Text style={styles.preview}>agent wallet {agentFromMnemonic(c.mnemonic).address}</Text>
             ) : null;
           })()}
           {error && <Text style={styles.error}>{error}</Text>}
@@ -215,8 +165,8 @@ export default function Recover() {
           <View style={styles.divider} />
           <Text style={styles.smallHead}>If you don&apos;t have the phrase</Text>
           <Text style={styles.small}>
-            Then this account cannot be recovered — not by us, not by anyone. The owner key is the only signer
-            that can move funds out, and it existed only on this device and on your written copy.
+            Then this wallet cannot be recovered — not by us, not by anyone. The key exists only as your written
+            phrase and, until now, on this device.
           </Text>
           <Pressable
             style={styles.danger}
@@ -225,150 +175,69 @@ export default function Recover() {
               router.replace("/onboarding");
             }}
           >
-            <Text style={styles.dangerText}>Forget this account and start fresh</Text>
+            <Text style={styles.dangerText}>Forget this wallet and start fresh</Text>
           </Pressable>
         </>
       )}
 
       {stage === "plan" && (
         <>
-          <Text style={styles.h1}>Sweep the account</Text>
+          <Text style={styles.h1}>Your agent wallet</Text>
           <Text style={styles.lede}>
-            This moves every token out of your smart account to an address you choose, signed by your owner key.
-            It is <Text style={styles.strong}>not</Text> bound by the caps your agent trades under — that is
-            what makes it work when a session key is gone or expired.
+            The agent trades from one ordinary Solana wallet, derived from your recovery phrase. To move its
+            funds, import the phrase or the key into a wallet app you control and send from there. Nothing on
+            this phone can stop you, and nothing here is bound by the agent&apos;s caps — those are warden&apos;s
+            own software, not a limit on the key.
           </Text>
 
-          {!plan ? (
-            <Pressable style={styles.primary} disabled={busy} onPress={doPlan}>
-              {busy ? (
-                <View style={styles.busyRow}>
-                  <ActivityIndicator color="#08120e" />
-                  <Text style={styles.primaryText}>{note ?? "reading…"}</Text>
-                </View>
-              ) : (
-                <Text style={styles.primaryText}>Check what&apos;s in the account</Text>
-              )}
+          <View style={styles.card}>
+            <Text style={styles.cardLabel}>wallet address</Text>
+            <Text style={styles.cardAddr} selectable>
+              {address ?? "—"}
+            </Text>
+            <Text style={styles.cardLabel}>derivation path</Text>
+            <Text style={styles.cardAddr}>{SOLANA_DERIVATION_PATH}</Text>
+          </View>
+
+          {mismatch && (
+            <Text style={styles.errorBox}>
+              This phrase derives a different wallet than the one this phone created ({expected}). It may be a
+              different phrase — check before you rely on it.
+            </Text>
+          )}
+
+          {address && (
+            <Pressable style={styles.ghost} onPress={() => Linking.openURL(addressUrl(address, chainId))}>
+              <Text style={styles.ghostText}>see what it holds on Solscan →</Text>
+            </Pressable>
+          )}
+
+          <Text style={styles.hint}>
+            Import the 12 words into Phantom, Solflare or Backpack and pick the account at {SOLANA_DERIVATION_PATH}
+            , or import the secret key below. Either way, check the address matches before sending anything.
+            Addresses are case-sensitive.
+          </Text>
+
+          {!secret ? (
+            <Pressable style={styles.dangerSolid} onPress={reveal}>
+              <Text style={styles.dangerSolidText}>Show the secret key — anyone who sees it can spend the funds</Text>
             </Pressable>
           ) : (
-            <>
-              <View style={styles.card}>
-                <Text style={styles.cardLabel}>smart account</Text>
-                <Text style={styles.cardAddr}>{plan.smartAccount}</Text>
-                <Text style={styles.cardLabel}>holds</Text>
-                {hasBalances ? (
-                  plan.balances.map((b) => (
-                    <View key={b.address} style={styles.balRow}>
-                      <Text style={styles.balSym}>{b.symbol}</Text>
-                      <Text style={styles.balAmt}>{b.amount}</Text>
-                    </View>
-                  ))
-                ) : (
-                  <Text style={styles.muted}>Nothing to sweep — every token balance is zero.</Text>
-                )}
-                <View style={styles.balRow}>
-                  <Text style={styles.balSymDim}>ETH (gas)</Text>
-                  <Text style={[styles.balAmt, noGas && { color: C.red }]}>{formatEther(plan.gasWei)}</Text>
-                </View>
-              </View>
-
-              {/* Two things people get wrong here, so both are said before the
-                  button rather than discovered after a failed transaction. */}
-              <Text style={styles.warnText}>
-                The sweep moves tokens only. The ETH above pays for the transaction and stays behind.
+            <View style={styles.card}>
+              <Text style={styles.cardLabel}>secret key (base58)</Text>
+              <Text style={styles.cardAddr} selectable>
+                {secret}
               </Text>
-              {noGas && (
-                <Text style={styles.errorBox}>
-                  This account has no ETH, so it cannot pay for its own recovery. Send a small amount of ETH to
-                  the address above first, then come back.
-                </Text>
-              )}
-
-              {hasBalances && (
-                <>
-                  <Text style={styles.label}>Send everything to</Text>
-                  <TextInput
-                    style={styles.inputOne}
-                    value={to}
-                    onChangeText={(t) => {
-                      setTo(t);
-                      setError(null);
-                    }}
-                    placeholder="0x… a wallet you control"
-                    placeholderTextColor={C.faint}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    spellCheck={false}
-                  />
-                  <Text style={styles.hint}>
-                    Use a normal wallet address you can already access — not this smart account, and not an
-                    exchange deposit address unless you are certain it accepts this chain.
-                  </Text>
-
-                  <Text style={styles.label}>Bundler URL</Text>
-                  <TextInput
-                    style={styles.inputOne}
-                    value={bundler}
-                    onChangeText={(t) => {
-                      setBundler(t);
-                      setError(null);
-                    }}
-                    placeholder="https://api.pimlico.io/v2/4663/rpc?apikey=…"
-                    placeholderTextColor={C.faint}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    spellCheck={false}
-                  />
-                  <Text style={styles.hint}>
-                    A smart account cannot send a transaction by itself — a bundler submits it. This app has no
-                    key of its own, so paste one from your dashboard settings or from pimlico.io.
-                  </Text>
-
-                  {error && <Text style={styles.error}>{error}</Text>}
-
-                  <Pressable
-                    style={[styles.dangerSolid, (busy || noGas) && styles.primaryOff]}
-                    disabled={busy || noGas}
-                    onPress={sweep}
-                  >
-                    {busy ? (
-                      <View style={styles.busyRow}>
-                        <ActivityIndicator color="#2a0a10" />
-                        <Text style={styles.dangerSolidText}>{note ?? "working…"}</Text>
-                      </View>
-                    ) : (
-                      <Text style={styles.dangerSolidText}>Sweep everything — this cannot be undone</Text>
-                    )}
-                  </Pressable>
-                </>
-              )}
-
-              {error && !hasBalances && <Text style={styles.error}>{error}</Text>}
-
-              <Pressable style={styles.ghost} onPress={() => router.replace("/")}>
-                <Text style={styles.ghostText}>back to the dashboard</Text>
+              <Pressable onPress={() => setSecret(null)}>
+                <Text style={styles.ghostText}>hide it again</Text>
               </Pressable>
-            </>
+            </View>
           )}
 
-          {error && !plan && <Text style={styles.error}>{error}</Text>}
-        </>
-      )}
+          {error && <Text style={styles.error}>{error}</Text>}
 
-      {stage === "sent" && (
-        <>
-          <Text style={styles.h1}>Swept</Text>
-          <Text style={styles.lede}>
-            Everything the account held has been sent to {to}. The transaction is on-chain — check it yourself
-            rather than taking our word for it.
-          </Text>
-          {txHash && (
-            <Pressable style={styles.primary} onPress={() => Linking.openURL(`${EXPLORER}/tx/${txHash}`)}>
-              <Text style={styles.primaryText}>View the receipt</Text>
-            </Pressable>
-          )}
           <Pressable style={styles.ghost} onPress={() => router.replace("/")}>
-            <Text style={styles.ghostText}>done</Text>
+            <Text style={styles.ghostText}>back to the dashboard</Text>
           </Pressable>
         </>
       )}

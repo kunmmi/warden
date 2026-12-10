@@ -6,19 +6,18 @@ import { describe, it } from "node:test";
 import { makeCustomStrategy, resolveStrategyFile, validateIntent } from "./custom";
 import type { Snapshot } from "./types";
 
-const ROUTER = "0x1111111111111111111111111111111111111111";
-const USDG = "0x3333333333333333333333333333333333333333";
-const AAPL = "0x4444444444444444444444444444444444444444";
+const ROUTER = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
+const USDG = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const AAPL = "So11111111111111111111111111111111111111112";
 
 function snap(): Snapshot {
   return {
     cashUsdg: 100_000_000n,
-    vaultUsdg: 0n,
     holdings: new Map(),
     prices: new Map(),
     pausedTokens: new Set(),
     staleFeeds: new Set(),
-    sequencerUp: true,
+    networkUp: true,
     // Wide open by default: these fixtures predate cap-aware sizing, so the
     // headroom must not clamp them. Clamping is pinned in its own test.
     spendHeadroomUsdg: 1_000_000_000_000n,
@@ -33,6 +32,30 @@ function tempDir(): string {
 }
 
 describe("validateIntent — user output is untrusted", () => {
+  it("REFUSES an EVM-style address anywhere an address is expected", () => {
+    const evm = "0x" + "ab".repeat(20);
+    for (const bad of [{ target: evm }, { sellToken: evm }, { buyToken: evm }]) {
+      const { intent, reason } = validateIntent({
+        kind: "swap", target: ROUTER, sellToken: USDG, buyToken: AAPL, sellAmountRaw: 1n, notionalUsdg: 1n, ...bad,
+      });
+      assert.equal(intent, null);
+      assert.match(reason ?? "", /address/);
+    }
+  });
+
+  it("accepts a transfer, and refuses the retired vault kinds", () => {
+    const ok = validateIntent({ kind: "transfer", target: USDG, recipient: ROUTER, amountUsdg: 5n });
+    assert.equal(ok.intent?.kind, "transfer");
+    assert.equal(validateIntent({ kind: "vault-deposit", target: ROUTER, amountUsdg: 5n }).intent, null);
+    assert.equal(validateIntent({ kind: "equity-order", ticker: "AAPL", side: "buy", notionalUsdg: 5n }).intent, null);
+  });
+
+  it("REFUSES a transfer with a malformed recipient or a non-positive amount", () => {
+    assert.equal(validateIntent({ kind: "transfer", target: USDG, recipient: "nope", amountUsdg: 5n }).intent, null);
+    assert.equal(validateIntent({ kind: "transfer", target: USDG, recipient: ROUTER, amountUsdg: 0n }).intent, null);
+    assert.equal(validateIntent({ kind: "transfer", target: USDG, recipient: ROUTER, amountUsdg: 5 as never }).intent, null);
+  });
+
   it("accepts a well-formed swap and strips extra fields", () => {
     const { intent } = validateIntent({
       kind: "swap",
@@ -129,7 +152,7 @@ describe("makeCustomStrategy — hot-loaded, crash-isolated", () => {
     // Rewrite the file with a real intent and force a different mtime.
     writeFileSync(
       file,
-      `export default { tick: () => [{ kind: "vault-deposit", target: "${ROUTER}", amountUsdg: 7n }] }`,
+      `export default { tick: () => [{ kind: "transfer", target: "${USDG}", recipient: "${ROUTER}", amountUsdg: 7n }] }`,
     );
     const future = new Date(Date.now() + 5_000);
     const { utimesSync } = await import("node:fs");
@@ -137,6 +160,6 @@ describe("makeCustomStrategy — hot-loaded, crash-isolated", () => {
 
     const intents = await s.tick(snap());
     assert.equal(intents.length, 1);
-    assert.equal(intents[0]!.kind, "vault-deposit");
+    assert.equal(intents[0]!.kind, "transfer");
   });
 });

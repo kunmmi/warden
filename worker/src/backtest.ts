@@ -15,7 +15,7 @@ import type { Holding, Snapshot, Strategy } from "./strategies/types";
 /** One bar of the input series. Prices in USD (8dp bigint), per symbol. */
 export interface Bar {
   tSec: number;
-  /** symbol → price8; a missing symbol means no feed this bar. */
+  /** symbol → price; a missing symbol means no feed this bar. */
   prices: Map<string, bigint>;
   /** Symbols whose underlying market is closed at this bar. */
   staleSymbols?: Set<string>;
@@ -25,12 +25,10 @@ export interface BacktestConfig {
   strategy: Strategy;
   limits: AgentLimits;
   /** symbol → token, the tradable universe (must match the strategy's). */
-  legs: ReadonlyMap<string, `0x${string}`>;
+  legs: ReadonlyMap<string, string>;
   initialCashUsdg: bigint;
   /** Flat execution cost applied to every swap, in bps of notional. */
   executionCostBps?: number;
-  /** Simple vault APY in bps applied to vault balance over elapsed time. */
-  vaultApyBps?: number;
 }
 
 export interface BacktestResult {
@@ -45,23 +43,24 @@ export interface BacktestResult {
 const ONE = 10n ** 18n;
 const YEAR_SEC = 365n * 86_400n;
 
-/** shares(18dp) valued at price8 → USDG 6dp. */
-function valueUsdg(shares: bigint, price8: bigint): bigint {
-  return (shares * price8) / 10n ** 20n;
+/** Backtest quantities are normalised to 18dp; prices are PRICE_DECIMALS (12dp). */
+const QTY_PRICE_DENOM = 10n ** 24n; // 10^18 (qty) × 10^12 (price) / 10^6 (USDG)
+
+/** shares(18dp) valued at price → USDG 6dp. */
+function valueUsdg(shares: bigint, price: bigint): bigint {
+  return (shares * price) / QTY_PRICE_DENOM;
 }
 
-/** USDG 6dp → shares(18dp) at price8. */
-function sharesFor(usdg: bigint, price8: bigint): bigint {
-  return price8 > 0n ? (usdg * 10n ** 20n) / price8 : 0n;
+/** USDG 6dp → shares(18dp) at price. */
+function sharesFor(usdg: bigint, price: bigint): bigint {
+  return price > 0n ? (usdg * QTY_PRICE_DENOM) / price : 0n;
 }
 
 export async function runBacktest(cfg: BacktestConfig, bars: readonly Bar[]): Promise<BacktestResult> {
   const costBps = BigInt(cfg.executionCostBps ?? 30);
-  const apyBps = BigInt(cfg.vaultApyBps ?? 0);
-  const tokenToSymbol = new Map([...cfg.legs.entries()].map(([s, t]) => [t.toLowerCase(), s]));
+  const tokenToSymbol = new Map([...cfg.legs.entries()].map(([s, t]) => [t, s]));
 
   let cash = cfg.initialCashUsdg;
-  let vault = 0n;
   const shares = new Map<string, bigint>(); // symbol → raw 18dp
   let hwm = 0n;
   // The daily caps are a ROLLING 24h budget in production, so the harness has to
@@ -77,15 +76,8 @@ export async function runBacktest(cfg: BacktestConfig, bars: readonly Bar[]): Pr
   let executed = 0;
   const rejectCounts = new Map<string, number>();
   const equitySeries: { tSec: number; equityUsdg: bigint }[] = [];
-  let prevT: number | null = null;
 
   for (const bar of bars) {
-    // Vault accrues simple interest over elapsed time.
-    if (prevT !== null && apyBps > 0n && vault > 0n) {
-      vault += (vault * apyBps * BigInt(bar.tSec - prevT)) / (10_000n * YEAR_SEC);
-    }
-    prevT = bar.tSec;
-
     // New day → the daily spend/ops budget refills, exactly as it does live.
     const barDay = Math.floor(bar.tSec / 86_400);
     if (dayIndex === null || barDay !== dayIndex) {
@@ -110,7 +102,7 @@ export async function runBacktest(cfg: BacktestConfig, bars: readonly Bar[]): Pr
       });
     }
 
-    const equity = cash + vault + positionsUsdg;
+    const equity = cash + positionsUsdg;
     hwm = equity > hwm ? equity : hwm;
     peak = equity > peak ? equity : peak;
     if (peak > 0n && equity < peak) {
@@ -121,19 +113,18 @@ export async function runBacktest(cfg: BacktestConfig, bars: readonly Bar[]): Pr
 
     const snap: Snapshot = {
       cashUsdg: cash,
-      vaultUsdg: vault,
       holdings,
       prices: new Map(
-        // Historical bars are feed history, so "chainlink" is the honest label —
-        // a backtest must not present replayed data as something it wasn't.
+        // Historical bars are replayed market data; label them as such rather than
+        // presenting them as something fresher.
         [...bar.prices.entries()].map(([s, p]) => [
           s,
-          { price8: p, stale: stale.has(s), source: "chainlink" as const },
+          { price: p, stale: stale.has(s), source: "dexscreener" as const },
         ]),
       ),
       pausedTokens: new Set(),
       staleFeeds: stale,
-      sequencerUp: true,
+      networkUp: true,
       spendHeadroomUsdg:
         cfg.limits.dailyUsdg > spentToday ? cfg.limits.dailyUsdg - spentToday : 0n,
       perTradeCapUsdg: cfg.limits.perTradeUsdg,
@@ -156,34 +147,17 @@ export async function runBacktest(cfg: BacktestConfig, bars: readonly Bar[]): Pr
       applyFill(intent);
       ops += 1;
       executed += 1;
-      if (intent.kind !== "vault-withdraw") {
-        spentToday +=
-          intent.kind === "swap" || intent.kind === "equity-order" ? intent.notionalUsdg : intent.amountUsdg;
-      }
+      spentToday += intent.kind === "swap" ? intent.notionalUsdg : intent.amountUsdg;
     }
 
     function applyFill(intent: TradeIntent) {
       if (intent.kind !== "swap") {
-        if (intent.kind === "equity-order" || intent.kind === "transfer") {
-          // The backtest replays the ON-CHAIN strategies against on-chain
-          // history; neither rail's strategies emit these kinds here, and
-          // inventing a fill model for them would be fiction. Counted (above),
-          // never filled.
-          return;
-        }
-        if (intent.kind === "vault-deposit") {
-          const amt = intent.amountUsdg > cash ? cash : intent.amountUsdg;
-          cash -= amt;
-          vault += amt;
-        } else {
-          const amt = intent.amountUsdg > vault ? vault : intent.amountUsdg;
-          vault -= amt;
-          cash += amt;
-        }
+        // Transfers are counted (above), never filled: inventing a fill model for
+        // money leaving the wallet would be fiction.
         return;
       }
-      const buySymbol = tokenToSymbol.get(intent.buyToken.toLowerCase());
-      const sellSymbol = tokenToSymbol.get(intent.sellToken.toLowerCase());
+      const buySymbol = tokenToSymbol.get(intent.buyToken);
+      const sellSymbol = tokenToSymbol.get(intent.sellToken);
       if (buySymbol) {
         // USDG → stock
         const price = bar.prices.get(buySymbol);

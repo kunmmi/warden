@@ -25,7 +25,7 @@
 import { statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { CASH, PANCAKESWAP, STOCK_TOKENS, USDT_DECIMALS } from "../../../packages/core/src/index";
+import { CASH, JUPITER, STOCK_TOKENS, CASH_DECIMALS, isSolanaAddress } from "../../../packages/core/src/index";
 import { homePaths } from "../home";
 import type { TradeIntent } from "../policy";
 import type { Snapshot, Strategy } from "./types";
@@ -41,19 +41,16 @@ export function customStrategiesDir(): string {
  * strategy files stay dependency-free (they live in ~/.warden/strategies,
  * outside any node_modules). Addresses come from the verified registry.
  *
- * PANCAKESWAP is the only execution venue here — it's the wall's sole
- * approved spender (see D008 in docs/DECISIONS.md). Uniswap/Rialto/Morpho
- * used to be exposed too, but a swap or vault intent naming any of them now
- * gets refused by checkPolicy's target-allowlist before it goes anywhere, so
- * offering them here was a standing invitation to write a strategy that
- * silently never trades. Removed rather than left as a trap.
+ * JUPITER is the only execution venue here — its program id is the one target
+ * the policy wall allows. Offering anything else would be a standing invitation
+ * to write a strategy that silently never trades.
  */
 export interface StrategyCtx {
   CASH: typeof CASH;
-  PANCAKESWAP: typeof PANCAKESWAP;
+  JUPITER: typeof JUPITER;
   STOCK_TOKENS: typeof STOCK_TOKENS;
-  /** token address by symbol, lowercase-safe lookups left to the caller */
-  tokenBySymbol: Record<string, `0x${string}`>;
+  /** token mint by symbol. Mints are case-sensitive base58 — never fold case. */
+  tokenBySymbol: Record<string, string>;
   /** 25 → 25_000_000n (USDG 6dp) */
   usdg: (v: number) => bigint;
 }
@@ -61,13 +58,11 @@ export interface StrategyCtx {
 export function buildStrategyCtx(): StrategyCtx {
   return {
     CASH,
-    PANCAKESWAP,
+    JUPITER,
     STOCK_TOKENS,
     tokenBySymbol: Object.fromEntries(STOCK_TOKENS.map((t) => [t.symbol, t.address])),
-    // See worker/src/index.ts's usdg() for why this goes through cents rather
-    // than `v * 10 ** USDT_DECIMALS` directly — that overflows float precision
-    // at 18dp (BSC's real USDT decimals).
-    usdg: (v: number) => BigInt(Math.round(v * 100)) * 10n ** BigInt(USDT_DECIMALS - 2),
+    // Scales through cents so float imprecision can't leak into the raw amount.
+    usdg: (v: number) => BigInt(Math.round(v * 100)) * 10n ** BigInt(CASH_DECIMALS - 2),
   };
 }
 
@@ -85,8 +80,8 @@ export function resolveStrategyFile(name: string, dir: string): string | null {
   return null;
 }
 
-function isHexAddress(v: unknown): v is `0x${string}` {
-  return typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v);
+function isAddress(v: unknown): v is string {
+  return isSolanaAddress(v);
 }
 
 /**
@@ -97,8 +92,8 @@ export function validateIntent(raw: unknown): { intent: TradeIntent | null; reas
   if (!raw || typeof raw !== "object") return { intent: null, reason: "not an object" };
   const i = raw as Record<string, unknown>;
   if (i.kind === "swap") {
-    if (!isHexAddress(i.target)) return { intent: null, reason: "swap.target is not an address" };
-    if (!isHexAddress(i.sellToken) || !isHexAddress(i.buyToken)) {
+    if (!isAddress(i.target)) return { intent: null, reason: "swap.target is not an address" };
+    if (!isAddress(i.sellToken) || !isAddress(i.buyToken)) {
       return { intent: null, reason: "swap tokens must be addresses" };
     }
     if (typeof i.sellAmountRaw !== "bigint" || i.sellAmountRaw <= 0n) {
@@ -118,12 +113,14 @@ export function validateIntent(raw: unknown): { intent: TradeIntent | null; reas
       },
     };
   }
-  if (i.kind === "vault-deposit" || i.kind === "vault-withdraw") {
-    if (!isHexAddress(i.target)) return { intent: null, reason: `${i.kind}.target is not an address` };
-    if (typeof i.amountUsdg !== "bigint" || i.amountUsdg <= 0n) {
-      return { intent: null, reason: `${i.kind}.amountUsdg must be a positive bigint` };
+  if (i.kind === "transfer") {
+    if (!isAddress(i.target) || !isAddress(i.recipient)) {
+      return { intent: null, reason: "transfer target and recipient must be addresses" };
     }
-    return { intent: { kind: i.kind, target: i.target, amountUsdg: i.amountUsdg } };
+    if (typeof i.amountUsdg !== "bigint" || i.amountUsdg <= 0n) {
+      return { intent: null, reason: "transfer.amountUsdg must be a positive bigint" };
+    }
+    return { intent: { kind: "transfer", target: i.target, recipient: i.recipient, amountUsdg: i.amountUsdg } };
   }
   return { intent: null, reason: `unknown kind ${String(i.kind)}` };
 }

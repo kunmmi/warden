@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { accountFromMnemonic, buildQuiz, newMnemonic, validateMnemonic } from "./mnemonic";
+import { Keypair, PublicKey } from "@solana/web3.js";
+import { SOLANA_DERIVATION_PATH, agentFromMnemonic, buildQuiz, newMnemonic, slip10Ed25519, validateMnemonic } from "./mnemonic";
 
 /**
  * The recovery phrase is the only route back to a funded account, so these tests
@@ -9,19 +10,63 @@ import { accountFromMnemonic, buildQuiz, newMnemonic, validateMnemonic } from ".
  * act on.
  */
 
+/**
+ * The public BIP-39 test phrase. It is a well-known vector, not anyone's wallet —
+ * never put a real phrase or key in a test file.
+ */
+const TEST_PHRASE = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+describe("agentFromMnemonic (SLIP-0010 ed25519, m/44'/501'/0'/0')", () => {
+  it("matches SLIP-0010's published ed25519 test vector 1", () => {
+    // https://github.com/satoshilabs/slips/blob/master/slip-0010.md, seed 000102…0f
+    const seed = Uint8Array.from(Buffer.from("000102030405060708090a0b0c0d0e0f", "hex"));
+    expect(Buffer.from(slip10Ed25519(seed, [])).toString("hex")).toBe(
+      "2b4be7f19ee27bbf30c667b642d5f4aa69fd169872f8fc3059c08ebae2eb19e7",
+    );
+    expect(Buffer.from(slip10Ed25519(seed, [0])).toString("hex")).toBe(
+      "68e0fe46dfb67e368c75379acec591dad19df3cde26e63b93a8e704f1dade7a3",
+    );
+  });
+
+  it("derives the known address and seed for the test phrase", () => {
+    // Cross-checked against @solana/web3.js Keypair.fromSeed(seed32) — and this is
+    // also the address Phantom shows for this phrase's first account.
+    const a = agentFromMnemonic(TEST_PHRASE);
+    expect(SOLANA_DERIVATION_PATH).toBe("m/44'/501'/0'/0'");
+    expect(Buffer.from(a.seed).toString("hex")).toBe(
+      "37df573b3ac4ad5b522e064e25b63ea16bcbe79d449e81a0268d1047948bb445",
+    );
+    expect(a.address).toBe("HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk");
+  });
+
+  it("agrees with @solana/web3.js on the public key", () => {
+    const a = agentFromMnemonic(TEST_PHRASE);
+    const kp = Keypair.fromSeed(a.seed);
+    expect(kp.publicKey.toBase58()).toBe(a.address);
+    expect(Buffer.from(kp.secretKey).equals(Buffer.from(a.secretKey))).toBe(true);
+  });
+
+  it("lays the secret key out as seed || publicKey (64 bytes)", () => {
+    const a = agentFromMnemonic(TEST_PHRASE);
+    expect(a.secretKey).toHaveLength(64);
+    expect(Buffer.from(a.secretKey.slice(0, 32)).equals(Buffer.from(a.seed))).toBe(true);
+    expect(Buffer.from(a.secretKey.slice(32)).equals(Buffer.from(new PublicKey(a.address).toBytes()))).toBe(true);
+  });
+});
+
 describe("newMnemonic", () => {
-  it("produces a valid 12-word phrase that derives an address", () => {
+  it("produces a valid 12-word phrase that derives a base58 address", () => {
     const m = newMnemonic();
     expect(m.split(" ")).toHaveLength(12);
     expect(validateMnemonic(m).ok).toBe(true);
-    expect(accountFromMnemonic(m).address).toMatch(/^0x[0-9a-fA-F]{40}$/);
+    expect(agentFromMnemonic(m).address).toMatch(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
   });
 
   it("is deterministic in the direction that matters — same phrase, same address", () => {
     // If this ever stopped holding, a correct recovery phrase would restore the
-    // wrong account and the funds would look gone.
+    // wrong wallet and the funds would look gone.
     const m = newMnemonic();
-    expect(accountFromMnemonic(m).address).toBe(accountFromMnemonic(m).address);
+    expect(agentFromMnemonic(m).address).toBe(agentFromMnemonic(m).address);
   });
 
   it("does not repeat itself", () => {

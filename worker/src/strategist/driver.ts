@@ -15,7 +15,6 @@ import { llmToolCall, type LlmCreds } from "../llm";
 /** Sanitized, typed market signals — numbers and enums only, no free text. */
 export interface Signals {
   cashUsdg: number;
-  vaultUsdg: number;
   equityUsdg: number;
   holdings: { symbol: string; valueUsdg: number; priceStale: boolean }[];
   prices: { symbol: string; usd: number; stale: boolean }[];
@@ -36,16 +35,18 @@ export const nullDriver: ProposalDriver = {
   propose: async () => ({ actions: [] }),
 };
 
-const SYSTEM = `You are the strategist for a stock-token trading agent on Robinhood Chain.
-Tokenized equities trade 24/7 while underlying markets close nights and weekends; Chainlink
-prices are stale when markets are closed (that is expected, not an error). Idle cash earns
-vault yield automatically — you do not manage the vault.
+const SYSTEM = `You are the strategist for a token-trading agent on Solana.
+Solana tokens trade 24/7 and the market is fast, thin and manipulable: prices come from
+DEX pools cross-checked between two sources, and a token whose pool is too shallow or whose
+sources disagree is simply not priced (that is expected, not an error). Memecoins can lose
+most of their value in minutes; weigh that before sizing.
 
 Propose portfolio actions via the propose_trades tool. Discipline rules:
-- Only trade symbols from tradableSymbols. Sizes are in USDG and must respect maxPerActionUsdg.
+- Only trade symbols from tradableSymbols. Sizes are in USDC and must respect maxPerActionUsdg.
 - Prefer few, deliberate actions; propose holds when nothing is attractive.
-- You cannot see order books; execution is quote-simulated and slippage-bounded downstream,
-  and every action passes a policy wall you cannot override. Propose intent, not execution.`;
+- You cannot see order books; execution is quoted via Jupiter, inspected and slippage-bounded
+  downstream, and every action passes a policy wall you cannot override. Propose intent,
+  not execution.`;
 
 const PROPOSE_TOOL = {
   name: "propose_trades",

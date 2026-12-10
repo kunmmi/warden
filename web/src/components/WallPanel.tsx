@@ -1,13 +1,18 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { explorerAddressUrl } from "@warden/core";
 import type { WallCase, WallInfo } from "@/app/api/wall/route";
+import { shortAddr } from "@/lib/format";
 
 /**
  * The trust layer, made first-class: the grant's caps and addresses with
- * explorer links ("don't trust us — verify it"), plus a "prove the wall"
- * button that fires malicious intents through the worker's own policy code
- * and shows each one bouncing. Hidden until a grant exists.
+ * explorer links, plus a "prove the wall" button that fires malicious intents
+ * through the worker's own policy code and shows each one bouncing. Hidden until
+ * a grant exists.
+ *
+ * Says plainly what the wall IS on Solana: the worker's policy layer, not an
+ * on-chain contract.
  */
 export function WallPanel() {
   const [info, setInfo] = useState<WallInfo | null>(null);
@@ -32,10 +37,9 @@ export function WallPanel() {
     };
   }, []);
 
-  if (!info?.armed || !info.caps || !info.addresses) return null;
+  if (!info?.armed || !info.caps || !info.wallet) return null;
 
-  const addr = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
-  const link = (a: string) => `${info.explorer}/address/${a}`;
+  const link = (a: string) => explorerAddressUrl(info.chainId!, a);
   const daysLeft = Math.max(0, Math.ceil((info.expiresAt! - Date.now() / 1000) / 86_400));
 
   async function prove() {
@@ -53,29 +57,33 @@ export function WallPanel() {
     <div className="panel wall-panel">
       <div className="section-title">the wall</div>
       <p className="wall-sub">
-        Don&apos;t trust us — verify it. These caps live in your account contract on{" "}
-        <b>{info.chainName}</b> ({info.chainId}); every address below is the chain&apos;s record,
-        not ours.
+        These caps are enforced by warden&apos;s <b>policy layer</b> on this machine, before anything
+        is signed — <b>not by the chain</b>. A plain Solana keypair has no on-chain spending rules, so
+        the hard limit on what the agent can lose is <b>what you funded the wallet with</b> (on{" "}
+        <b>{info.chainName}</b>). Fund only what you can afford to lose.
       </p>
 
       <div className="wall-caps mono">
-        <span className="cap">max <b>{info.caps.perTradeUsdg} USDG</b>/trade</span>
-        <span className="cap"><b>{info.caps.dailyUsdg} USDG</b>/day</span>
+        <span className="cap">max <b>{info.caps.perTradeUsdg} USDC</b>/trade</span>
+        <span className="cap"><b>{info.caps.dailyUsdg} USDC</b>/day</span>
         <span className="cap"><b>{info.caps.maxOpsPerDay}</b> ops/day</span>
         <span className="cap">breaker <b>{info.caps.maxDrawdownPct}%</b></span>
-        <span className="cap">key dies in <b>{daysLeft}d</b></span>
+        <span className="cap">grant expires in <b>{daysLeft}d</b></span>
       </div>
 
       <div className="wall-addrs mono">
-        <a href={link(info.addresses.smartAccount)} target="_blank" rel="noreferrer">
-          account {addr(info.addresses.smartAccount)} ↗
+        <a href={link(info.wallet)} target="_blank" rel="noreferrer" title={info.wallet}>
+          agent wallet {shortAddr(info.wallet)} ↗
         </a>
-        <a href={link(info.addresses.sessionKey)} target="_blank" rel="noreferrer">
-          session key {addr(info.addresses.sessionKey)} ↗
-        </a>
-        <a href={link(info.addresses.owner)} target="_blank" rel="noreferrer">
-          owner {addr(info.addresses.owner)} ↗
-        </a>
+        {(info.withdrawalAddresses ?? []).length === 0 ? (
+          <span className="dim">no withdrawal addresses — the agent can&apos;t send funds out</span>
+        ) : (
+          info.withdrawalAddresses!.map((w) => (
+            <a key={w} href={link(w)} target="_blank" rel="noreferrer" title={w}>
+              may send to {shortAddr(w)} ↗
+            </a>
+          ))
+        )}
       </div>
 
       <button className="wall-prove" onClick={() => void prove()} disabled={proving}>
@@ -94,9 +102,10 @@ export function WallPanel() {
           ))}
           <p className="wall-note">
             Each attempt just ran through <code>worker/src/policy.ts</code> — the same deterministic
-            policy the worker applies to every intent, using your grant&apos;s real caps. It mirrors
-            (never replaces) the on-chain wall: the account contract enforces these limits
-            independently, so they hold even if this software were compromised.
+            policy the worker applies to every intent, using your grant&apos;s real caps. Nothing was
+            signed and nothing touched the chain. This shows the <b>worker</b> refusing bad intents;
+            it is not an on-chain guarantee — if the worker process itself were compromised, only the
+            amount in the wallet would limit the damage.
           </p>
         </div>
       )}

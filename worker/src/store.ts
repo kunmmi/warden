@@ -332,15 +332,17 @@ export async function ensureAgent(grant: StoredGrant): Promise<string> {
          caps = excluded.caps, expires_at = excluded.expires_at, session_key_address = excluded.session_key_address`,
     )
     .run(
-      grant.smartAccount,
-      grant.owner,
-      grant.sessionKeyAddress,
+      // Solana has one hot key, so agent id, owner and signer are all the wallet.
+      // The column names are inherited from the EVM schema and kept for the dashboard.
+      grant.wallet,
+      grant.wallet,
+      grant.wallet,
       grant.chainId,
       JSON.stringify(grant.caps),
       grant.grantedAt,
       grant.expiresAt,
     );
-  return grant.smartAccount;
+  return grant.wallet;
 }
 
 /** Persisted HWM + accrued fees, loaded at arm time. */
@@ -749,7 +751,7 @@ export interface PaperBookRow {
   vaultUsdg: number;
   hwmUsdg: number;
   /** symbol → { token, shares } */
-  shares: Record<string, { token: `0x${string}`; shares: number }>;
+  shares: Record<string, { token: string; shares: number }>;
 }
 
 /** Load the paper book, seeding it with the starting cash on first touch. */
@@ -782,7 +784,7 @@ export async function setPaperBook(agentId: string, book: PaperBookRow): Promise
 export function seenPools(): Set<string> {
   try {
     const rows = getDb().prepare("SELECT address FROM discovered_pools").all() as { address: string }[];
-    return new Set(rows.map((r) => r.address.toLowerCase()));
+    return new Set(rows.map((r) => r.address));
   } catch {
     return new Set();
   }
@@ -793,7 +795,7 @@ export function markPoolSeen(address: string, symbol: string): void {
   try {
     getDb()
       .prepare("INSERT OR IGNORE INTO discovered_pools (address, symbol) VALUES (?, ?)")
-      .run(address.toLowerCase(), symbol.slice(0, 16));
+      .run(address, symbol.slice(0, 16));
     // A launchy chain could otherwise grow this forever. 5k rows is far more
     // than dedupe needs and keeps the table trivial to scan.
     getDb().exec(
@@ -834,7 +836,7 @@ export function recordCandidate(c: PoolCandidate): void {
            symbol = excluded.symbol, decimals = excluded.decimals,
            liquidity_usd = excluded.liquidity_usd, fdv_usd = excluded.fdv_usd`,
       )
-      .run(c.address.toLowerCase(), c.symbol.slice(0, 16), c.decimals, c.liquidityUsd, c.fdvUsd);
+      .run(c.address, c.symbol.slice(0, 16), c.decimals, c.liquidityUsd, c.fdvUsd);
   } catch (e) {
     console.error("[store] candidate upsert failed:", e);
   }

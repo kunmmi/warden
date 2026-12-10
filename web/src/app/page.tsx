@@ -22,7 +22,7 @@ export default function Dashboard() {
         </div>
         <span className="chain-pill">
           <span className="dot" />
-          BSC · 56
+          Solana
         </span>
         <ChainStats />
         <Link href="/scoreboard" className="mono" style={{ color: "var(--text-dim)", fontSize: 12 }}>

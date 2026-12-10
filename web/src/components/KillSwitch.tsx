@@ -1,16 +1,16 @@
 "use client";
 
 import { useState } from "react";
-import { clearGrant } from "@/lib/session";
+import { discardGrant } from "@/lib/session";
 
 /**
  * The kill switch — trust artifact #1. Two-step arm/confirm so a stray click
  * can't fire it, but confirmation is one press, not a modal maze.
  *
- * What "kill" does today (counterfactual accounts, testnet demo): destroys the
- * grant server-side and the session key client-side; the worker halts on its
- * next tick. The on-chain hard expiry remains the backstop. On-chain nonce
- * revocation ships with the funded-account flow.
+ * What "kill" does: removes grant.json, so the worker halts on its next tick. The
+ * wallet's key is ARCHIVED (~/.warden/grants), not destroyed, so any funds in it
+ * stay reachable — export the key from "recover funds". Nothing on-chain changes:
+ * a Solana keypair can't be revoked, only left unused (or emptied).
  */
 export function KillSwitch() {
   const [arming, setArming] = useState(false);
@@ -19,11 +19,10 @@ export function KillSwitch() {
   async function kill() {
     setState("killing");
     try {
-      await fetch("/api/grants", { method: "DELETE" });
+      await discardGrant();
     } catch {
-      // server unreachable — still destroy the local key below
+      // server unreachable — nothing local to clean up
     }
-    clearGrant();
     setState("done");
     setTimeout(() => window.location.reload(), 900);
   }
@@ -34,7 +33,7 @@ export function KillSwitch() {
         <button className="killall" disabled>
           ✓ all agents killed
         </button>
-        <div className="killall-note">grant destroyed · worker halts on its next tick</div>
+        <div className="killall-note">agent stopped · key archived, funds untouched · worker halts on its next tick</div>
       </>
     );
   }
@@ -57,8 +56,8 @@ export function KillSwitch() {
       </button>
       <div className="killall-note">
         {arming
-          ? "destroys the grant + session key · worker halts on its next tick"
-          : "revokes every session key · positions untouched"}
+          ? "stops the agent · the key is archived, never deleted · worker halts on its next tick"
+          : "stops every agent · positions and funds untouched"}
       </div>
     </>
   );

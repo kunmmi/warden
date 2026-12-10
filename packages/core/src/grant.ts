@@ -1,23 +1,7 @@
 /** Grant shapes shared by web (issuer) and worker (consumer). */
 
-import {
-  CASH,
-  LEGACY_TRADEABLE_SYMBOLS,
-  STOCK_TOKENS,
-  TRADEABLE_SYMBOLS,
-  type CustomToken,
-} from "./tokens";
-
-/**
- * grantFeatures marker meaning "this signature carries the WIDE tradable set".
- *
- * TRADEABLE_SYMBOLS grows as pools are seeded, but a session key signed last
- * month has last month's list sealed into its call policy. Reading the current
- * constant and assuming an old grant covers it is exactly the bug that let a
- * position be bought and never sold — so the grant declares what it carries,
- * and code that needs to know asks the grant, not the constant.
- */
-export const TRADEABLE_V2 = "tradeable-v2";
+import type { Address } from "./address";
+import { CASH, STOCK_TOKENS, type CustomToken } from "./tokens";
 
 export interface GrantCaps {
   perTradeUsdg: number;
@@ -27,116 +11,76 @@ export interface GrantCaps {
   maxOpsPerDay: number;
 }
 
+/**
+ * The agent's capped hot wallet.
+ *
+ * THE SAFETY MODEL, STATED PLAINLY. This is not a smart account and nothing on
+ * chain enforces the caps. The agent holds a local keypair; warden's own code
+ * (worker/src/policy.ts) enforces the per-trade, daily, ops and drawdown limits
+ * before anything is signed. A compromised or buggy worker could therefore spend
+ * everything in this wallet. What bounds the loss is the one thing code cannot
+ * be talked out of: how much you sent to the address. Fund it with what you are
+ * prepared to lose and keep the rest elsewhere.
+ */
 export interface StoredGrant {
-  smartAccount: `0x${string}`;
-  owner: `0x${string}`;
-  sessionKeyAddress: `0x${string}`;
-  /** ZeroDev serialized permission account — everything the worker needs to act. */
-  serialized: string;
+  /** Base58 public key of the hot wallet. Also the agent's id. */
+  wallet: Address;
+  /** Base58 64-byte secret key. Written 0600 on the owner's machine, never transmitted. */
+  secretKey: string;
   caps: GrantCaps;
   grantedAt: number;
   expiresAt: number;
+  /** SOLANA_MAINNET (101) or SOLANA_DEVNET (103). */
   chainId: number;
   /**
-   * Capabilities baked into this grant's on-chain call policy beyond the
-   * original set (e.g. "transfer"). Lets the worker tell a pre-transfer grant
-   * apart from a new one instead of letting the UserOp revert at the wall.
+   * Addresses the owner pre-registered as places this wallet may send USDC to.
+   * Empty / absent = the agent cannot transfer out at all.
    */
-  grantFeatures?: string[];
-  /**
-   * Owner-added token addresses (lowercase) whose approve() this grant's
-   * on-chain call policy actually covers, beyond the built-in tradable set.
-   *
-   * Recorded so the worker can tell "you added CATE in settings" apart from
-   * "the signed key is allowed to sell CATE" — those are different facts, and
-   * only the second one is true without a re-sign. Without this the mismatch
-   * would only surface as a UserOp reverting at the wall, long after the owner
-   * thought they'd enabled it.
-   */
-  grantTokens?: string[];
-  /** TESTNET ONLY — production signers live in a TEE, never serialized. */
-  demoSessionPrivateKey: `0x${string}`;
-  /**
-   * TESTNET ONLY — the generated owner key that controls the account. When the
-   * wallet is created in-browser (no external wallet connected) this is the ONLY
-   * way to recover funds, so the UI forces the user to back it up before
-   * funding. Absent when an external wallet (MetaMask) was the owner.
-   */
-  demoOwnerPrivateKey?: `0x${string}`;
+  withdrawalAddresses?: Address[];
+  /** Owner-added mints the agent may trade beyond the curated registry. */
+  grantTokens?: Address[];
 }
 
 /**
- * Addresses every grant can already approve without being asked to: USDG plus
- * the built-in tradable stock tokens. An owner-added entry that lands here needs
- * no extra permission and is never reported as uncovered.
- *
- * Shared deliberately. web/src/lib/session.ts skips these when baking extra
- * permissions into the call policy, and the worker skips them when deciding what
- * to warn about — if those two lists drifted, the warning would be wrong in one
- * direction or the other.
+ * Mints every grant can trade without being asked to: cash plus the curated
+ * registry. An owner-added entry that lands here needs no extra permission.
+ * Case-sensitive — base58 is.
  */
-export function builtinGrantTargets(grant?: Pick<StoredGrant, "grantFeatures"> | null): Set<string> {
-  // No grant supplied = "what would a grant signed RIGHT NOW carry" — the
-  // issuer's question. With a grant, the answer is whatever THAT signature
-  // sealed, which for anything older than 2026-07-27 is the legacy three.
-  const symbols =
-    grant === undefined || grant?.grantFeatures?.includes(TRADEABLE_V2)
-      ? (TRADEABLE_SYMBOLS as readonly string[])
-      : (LEGACY_TRADEABLE_SYMBOLS as readonly string[]);
-  return new Set<string>([
-    (CASH.USDT as string).toLowerCase(),
-    ...STOCK_TOKENS.filter((t) => symbols.includes(t.symbol)).map((t) => t.address.toLowerCase()),
-  ]);
+export function builtinGrantTargets(_grant?: Pick<StoredGrant, "grantTokens"> | null): Set<string> {
+  return new Set<string>([CASH.USDC, ...STOCK_TOKENS.map((t) => t.address)]);
 }
 
 /**
- * Every token address this signature can approve for a SELL: the built-in set
- * it carries, plus any owner-added extras baked in at signing time.
- *
- * This is the set the worker checks a BUY against. Entering a position the key
- * cannot exit is the one outcome no cap protects you from.
+ * Every mint this grant may trade: the built-in set plus owner-added extras.
+ * Unlike an EVM session key there is no per-token sell permission to be missing,
+ * so "tradable" and "sellable" are the same set; whether an exit actually exists
+ * is a live-liquidity question answered by a sell quote, not by the grant.
  */
-export function sellableAssets(grant: Pick<StoredGrant, "grantFeatures" | "grantTokens"> | null): Set<string> {
+export function sellableAssets(grant: Pick<StoredGrant, "grantTokens"> | null): Set<string> {
   const set = builtinGrantTargets(grant);
-  for (const a of grant?.grantTokens ?? []) set.add(a.toLowerCase());
+  for (const a of grant?.grantTokens ?? []) set.add(a);
   return set;
 }
 
-/**
- * Which of the owner's configured tokens this signature actually lets the agent
- * sell. `grantTokens` absent means the grant predates the field entirely — and a
- * grant signed before extras existed genuinely has no extra approve permission
- * in its call policy, so "unknown" and "none" are the same fact here.
- */
+/** Which of the owner's configured custom tokens this grant covers. */
 export function tokenCoverage(
   configured: readonly CustomToken[],
-  grant: Pick<StoredGrant, "grantTokens" | "grantFeatures"> | null | undefined,
+  grant: Pick<StoredGrant, "grantTokens"> | null | undefined,
 ): { covered: CustomToken[]; uncovered: CustomToken[] } {
-  // Pass the grant through, not `undefined` — asking what THIS signature covers,
-  // not what a fresh one would.
-  const sellable = sellableAssets(grant ?? null);
+  const tradable = sellableAssets(grant ?? null);
   const covered: CustomToken[] = [];
   const uncovered: CustomToken[] = [];
-  for (const t of configured) {
-    (sellable.has(t.address.toLowerCase()) ? covered : uncovered).push(t);
-  }
+  for (const t of configured) (tradable.has(t.address) ? covered : uncovered).push(t);
   return { covered, uncovered };
 }
 
-/**
- * Registry symbols the owner has selected that this grant cannot sell.
- *
- * The settings UI offers every symbol in the registry, but only the ones baked
- * into the signature can be approved for a sell — and approving USDG is generic,
- * so the buy side works regardless. That asymmetry is what let someone pick AAPL
- * and end up holding it forever. Reported, and refused at the wall.
- */
+/** Registry symbols the owner selected that this grant cannot trade. Always empty for registry tokens. */
 export function uncoveredBasketSymbols(
   basketSymbols: readonly string[],
-  grant: Pick<StoredGrant, "grantFeatures" | "grantTokens"> | null | undefined,
+  grant: Pick<StoredGrant, "grantTokens"> | null | undefined,
 ): string[] {
-  const sellable = sellableAssets(grant ?? null);
-  return STOCK_TOKENS.filter(
-    (t) => basketSymbols.includes(t.symbol) && !sellable.has(t.address.toLowerCase()),
-  ).map((t) => t.symbol);
+  const tradable = sellableAssets(grant ?? null);
+  return STOCK_TOKENS.filter((t) => basketSymbols.includes(t.symbol) && !tradable.has(t.address)).map(
+    (t) => t.symbol,
+  );
 }

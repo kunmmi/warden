@@ -1,160 +1,44 @@
 "use client";
 
 import { useState } from "react";
-import { bscChain, bscTestnet } from "@warden/core";
+import { shortAddr } from "@/lib/format";
+import { KeyExport } from "./KeyExport";
 
 /**
- * "Get my money out" — the one-click counterpart to `warden recover`.
+ * "Get my money out" — on Solana that is exporting the agent's key.
  *
- * Funds sit in a counterfactual smart account, not a plain wallet, so users
- * can't reach them by importing the owner key into MetaMask. This sweeps the
- * balance to any address they control, signed by the owner (sudo) key — works
- * even after a kill switch. For an active agent the server signs with the key in
- * grant.json (nothing typed); after a kill, the user pastes their backed-up key.
+ * The agent wallet is a plain keypair: import its secret key into Phantom or
+ * Solflare and the SOL, USDC and every token are right there — no sweep
+ * transaction, no bundler, nothing to deploy. Works after a kill switch too,
+ * because the key is archived (never deleted) when an agent is killed.
  */
 
-interface Balance {
-  symbol: string;
-  amount: string;
-}
 interface Ctx {
   hasStoredKey: boolean;
-  hasBundler: boolean;
+  wallet?: string;
   chainId?: number;
-  explorer?: string;
-  smartAccount?: string;
-  ownerAddress?: string;
-  balances?: Balance[];
-  error?: string;
+  explorerUrl?: string;
+  archived?: { wallet: string; chainId: number }[];
 }
-interface PlanRes {
-  smartAccount: string;
-  ownerAddress: string;
-  explorer: string;
-  chainId: number;
-  balances: Balance[];
-  error?: string;
-}
-interface SweepRes {
-  txHash: string;
-  to: string;
-  smartAccount: string;
-  explorer: string;
-  balances: Balance[];
-  error?: string;
-  confirmRequired?: boolean;
-}
-
-const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
-const isAddr = (v: string) => /^0x[0-9a-fA-F]{40}$/.test(v.trim());
-const isKey = (v: string) => /^0x[0-9a-fA-F]{64}$/.test(v.trim());
-const MAINNET = bscChain.id;
-const TESTNET = bscTestnet.id;
 
 export function RecoverPanel() {
   const [open, setOpen] = useState(false);
   const [ctx, setCtx] = useState<Ctx | null>(null);
-  const [loadingCtx, setLoadingCtx] = useState(false);
-
-  const [ownerKey, setOwnerKey] = useState("");
-  const [chainId, setChainId] = useState<number>(MAINNET);
-  const [plan, setPlan] = useState<PlanRes | null>(null);
-
-  const [to, setTo] = useState("");
-  const [busy, setBusy] = useState<null | "checking" | "sweeping">(null);
-  const [result, setResult] = useState<SweepRes | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // Stored-key sweeps need a code from the terminal running `warden start` —
-  // set once the server asks for it, cleared on success or a fresh sweep target.
-  const [awaitingCode, setAwaitingCode] = useState(false);
-  const [confirmCode, setConfirmCode] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   async function expand() {
     setOpen(true);
-    if (ctx || loadingCtx) return;
-    setLoadingCtx(true);
+    if (ctx || loading) return;
+    setLoading(true);
     try {
-      const r = await fetch("/api/recover");
+      const r = await fetch("/api/recover", { cache: "no-store" });
       setCtx((await r.json()) as Ctx);
+      setFailed(false);
     } catch {
-      setCtx({ hasStoredKey: false, hasBundler: false, error: "couldn't reach the recovery service" });
+      setFailed(true);
     }
-    setLoadingCtx(false);
-  }
-
-  async function checkPasted() {
-    setError(null);
-    if (!isKey(ownerKey)) {
-      setError("that isn't a 32-byte owner key (0x + 64 hex chars).");
-      return;
-    }
-    setBusy("checking");
-    try {
-      const r = await fetch("/api/recover", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "plan", ownerKey: ownerKey.trim(), chainId }),
-      });
-      const j = (await r.json()) as PlanRes;
-      if (!r.ok || j.error) setError(j.error ?? "couldn't read that wallet.");
-      else setPlan(j);
-    } catch {
-      setError("couldn't reach the recovery service.");
-    }
-    setBusy(null);
-  }
-
-  // Balances/addresses come from the pasted-key plan if present, else the GET ctx.
-  const balances = plan?.balances ?? ctx?.balances ?? [];
-  const smartAccount = plan?.smartAccount ?? ctx?.smartAccount;
-  const explorer = plan?.explorer ?? ctx?.explorer;
-  const activeChain = plan?.chainId ?? ctx?.chainId ?? chainId;
-  const hasBundler = ctx?.hasBundler ?? false;
-  // Do we know what's in the account yet? (stored-key ctx, or a checked paste.)
-  const known = !!(plan || (ctx?.hasStoredKey && ctx));
-  const empty = known && balances.length === 0;
-
-  async function sweep(withCode?: string) {
-    setError(null);
-    if (!isAddr(to)) {
-      setError("enter a valid destination address (0x + 40 hex).");
-      return;
-    }
-    // Only the FIRST attempt needs the irreversibility confirm — resubmitting
-    // with the terminal code is completing the same sweep, not starting a new one.
-    if (!withCode) {
-      const list = balances.map((b) => `${b.amount} ${b.symbol}`).join(", ") || "the balance";
-      if (!window.confirm(`Sweep ${list} to ${to.trim()}?\n\nThis is real and irreversible. The account keeps a little ETH to pay for gas.`)) {
-        return;
-      }
-    }
-    setBusy("sweeping");
-    try {
-      const body: Record<string, unknown> = { mode: "sweep", to: to.trim() };
-      if (plan) {
-        body.ownerKey = ownerKey.trim();
-        body.chainId = chainId;
-      }
-      if (withCode) body.confirmCode = withCode;
-      const r = await fetch("/api/recover", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const j = (await r.json()) as SweepRes;
-      if (j.confirmRequired) {
-        setAwaitingCode(true);
-        setError(null);
-      } else if (!r.ok || j.error) {
-        setError(j.error ?? "recovery failed.");
-      } else {
-        setAwaitingCode(false);
-        setResult(j);
-      }
-    } catch {
-      setError("couldn't reach the recovery service.");
-    }
-    setBusy(null);
+    setLoading(false);
   }
 
   return (
@@ -164,147 +48,57 @@ export function RecoverPanel() {
       {!open ? (
         <>
           <p className="recover-sub">
-            Your money lives in a smart account, not a MetaMask wallet — so importing the owner key
-            won&apos;t show it. Sweep it back to any address you control, anytime (even after a kill).
+            Your agent&apos;s wallet is a plain Solana keypair. Export its key and import it into
+            Phantom or Solflare to move the funds yourself — anytime, even after a kill switch.
           </p>
           <button className="recover-btn" onClick={() => void expand()}>
-            🛡 recover my funds
+            🔑 get my funds out
           </button>
         </>
-      ) : loadingCtx ? (
-        <p className="recover-sub">reading your account…</p>
-      ) : result ? (
-        <div className="recover-done">
-          <p className="recover-sub">
-            <b>Recovered ✓</b> — {result.balances.map((b) => `${b.amount} ${b.symbol}`).join(", ")} sent to{" "}
-            <span className="mono">{short(result.to)}</span>.
-          </p>
-          <a className="recover-btn" href={`${result.explorer}/tx/${result.txHash}`} target="_blank" rel="noreferrer">
-            view the transaction ↗
-          </a>
-        </div>
+      ) : loading ? (
+        <p className="recover-sub">reading your wallets…</p>
+      ) : failed || !ctx ? (
+        <p className="recover-err mono">couldn&apos;t reach the recovery service.</p>
       ) : (
         <>
-          {/* Killed/expired: no stored key — ask for the backed-up one. */}
-          {ctx && !ctx.hasStoredKey && !plan && (
+          {ctx.hasStoredKey && ctx.wallet ? (
             <>
               <p className="recover-sub">
-                No active agent on this machine, so paste the <b>owner key</b> you backed up when you
-                created the wallet. It stays on your machine — it&apos;s used once to sign the sweep.
+                active agent wallet{" "}
+                {ctx.explorerUrl ? (
+                  <a className="mono" href={ctx.explorerUrl} target="_blank" rel="noreferrer">
+                    {shortAddr(ctx.wallet)} ↗
+                  </a>
+                ) : (
+                  <span className="mono">{shortAddr(ctx.wallet)}</span>
+                )}
               </p>
-              <input
-                className="recover-input mono"
-                type="password"
-                placeholder="owner key (0x…)"
-                value={ownerKey}
-                onChange={(e) => setOwnerKey(e.target.value)}
-                autoComplete="off"
-              />
-              <div className="recover-chain">
-                <label>
-                  <input type="radio" checked={chainId === MAINNET} onChange={() => setChainId(MAINNET)} /> mainnet · {MAINNET}
-                </label>
-                <label>
-                  <input type="radio" checked={chainId === TESTNET} onChange={() => setChainId(TESTNET)} /> testnet · {TESTNET}
-                </label>
-              </div>
-              <button className="recover-btn" onClick={() => void checkPasted()} disabled={busy !== null}>
-                {busy === "checking" ? "reading the wallet…" : "check what's in it"}
-              </button>
+              <KeyExport />
             </>
+          ) : (
+            <p className="recover-sub">No active agent on this machine.</p>
           )}
 
-          {/* Balances known — show them and the sweep form. */}
-          {known && (
+          {(ctx.archived ?? []).length > 0 && (
             <>
-              {smartAccount && (
-                <p className="recover-sub">
-                  account{" "}
-                  {explorer ? (
-                    <a className="mono" href={`${explorer}/address/${smartAccount}`} target="_blank" rel="noreferrer">
-                      {short(smartAccount)} ↗
-                    </a>
-                  ) : (
-                    <span className="mono">{short(smartAccount)}</span>
-                  )}{" "}
-                  · chain {activeChain}
-                </p>
-              )}
-
-              {empty ? (
-                <p className="recover-sub">This account is empty — nothing to recover.</p>
-              ) : (
-                <>
-                  <div className="recover-holdings mono">
-                    {balances.map((b) => (
-                      <span key={b.symbol} className="recover-hold">
-                        {b.amount} {b.symbol}
-                      </span>
-                    ))}
-                  </div>
-
-                  {!hasBundler && (
-                    <p className="recover-warn">
-                      Recovery sends an on-chain transaction, so it needs your bundler key. Add a free
-                      Pimlico key in <a href="/settings">settings</a>, then come back.
-                    </p>
-                  )}
-
-                  <input
-                    className="recover-input mono"
-                    type="text"
-                    placeholder="send to… (an address you control, e.g. MetaMask)"
-                    value={to}
-                    onChange={(e) => {
-                      setTo(e.target.value);
-                      setAwaitingCode(false);
-                      setConfirmCode("");
-                    }}
-                    autoComplete="off"
-                  />
-                  {!plan && awaitingCode ? (
-                    <>
-                      <p className="recover-warn">
-                        This sweep uses the key stored on this machine, so it needs proof you&apos;re actually
-                        here: check the terminal running <span className="mono">warden start</span> for a
-                        6-digit code and enter it below. Expires in 2 minutes.
-                      </p>
-                      <input
-                        className="recover-input mono"
-                        type="text"
-                        inputMode="numeric"
-                        placeholder="6-digit code from the terminal"
-                        value={confirmCode}
-                        onChange={(e) => setConfirmCode(e.target.value)}
-                        autoComplete="off"
-                      />
-                      <button
-                        className="recover-btn go"
-                        onClick={() => void sweep(confirmCode.trim())}
-                        disabled={busy !== null || confirmCode.trim().length !== 6}
-                      >
-                        {busy === "sweeping" ? "confirming…" : "confirm sweep →"}
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      className="recover-btn go"
-                      onClick={() => void sweep()}
-                      disabled={busy !== null || !hasBundler || !isAddr(to)}
-                    >
-                      {busy === "sweeping" ? "signing & sending (up to a minute)…" : "recover funds →"}
-                    </button>
-                  )}
-                </>
-              )}
+              <p className="recover-sub" style={{ marginTop: 14 }}>
+                Archived wallets (killed or replaced) — their keys are still on this machine:
+              </p>
+              {ctx.archived!.map((a) => (
+                <div key={a.wallet} style={{ marginBottom: 10 }}>
+                  <p className="recover-sub mono">
+                    {shortAddr(a.wallet)} · {a.chainId === 103 ? "devnet" : "mainnet"}
+                  </p>
+                  <KeyExport wallet={a.wallet} buttonLabel="🔑 export this wallet's key" />
+                </div>
+              ))}
             </>
           )}
-
-          {error && <p className="recover-err mono">{error}</p>}
 
           <p className="recover-note">
-            Signed by your <b>owner key</b> (not the capped session key), so it works after a kill and
-            isn&apos;t bound by trade limits. Same engine as <span className="mono">warden recover</span>.
+            The key is read from <span className="mono">~/.warden</span> on this machine and shown
+            only after you enter a code from the terminal. Moving funds is then done in your own
+            wallet — warden never sends them for you.
           </p>
         </>
       )}

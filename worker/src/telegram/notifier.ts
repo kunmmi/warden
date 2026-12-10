@@ -37,7 +37,8 @@ export interface AlertInputs {
   /** The breaker limit, bps; null when not armed. */
   breakerBps: number | null;
   /** Native gas balance; null when unknown. */
-  gasWei: bigint | null;
+  /** Native SOL balance in lamports, null when unknown. */
+  lamports: bigint | null;
 }
 
 export interface NotifierDeps {
@@ -54,7 +55,7 @@ export interface NotifierDeps {
 const LOOP_GAP_MS = 15_000;
 const IDLE_GAP_MS = 30_000;
 const CONDITION_COOLDOWN_SEC = 6 * 3600;
-const LOW_GAS_WEI = 500_000_000_000_000n; // 0.0005 native — a few trades left
+const LOW_SOL_LAMPORTS = 10_000_000n; // 0.01 SOL — the fee reserve; below this exits can fail
 
 function openRO(): DatabaseSync | null {
   const file = homePaths.db();
@@ -128,7 +129,7 @@ export function tradeDigestLine(rows: TradeAgg[], periodMin: number): string {
 
 export interface NotifierHandle {
   stop(): void;
-  /** Called from the tick with fresh feed prices (symbol → {price8, stale}). */
+  /** Called from the tick with fresh feed prices (symbol → {price, stale}). */
   publishPrices(prices: Map<string, PriceQuote>): void;
 }
 
@@ -204,10 +205,10 @@ export function startNotifier(deps: NotifierDeps): NotifierHandle {
     if (inputs.grantExpiresAt !== null) {
       const left = inputs.grantExpiresAt - now();
       if (left > 0 && left < 86_400) {
-        // Key includes the expiry so a re-signed grant alerts afresh.
+        // Key includes the expiry so a renewed grant alerts afresh.
         await fire(
           `grant-expiry:${inputs.grantExpiresAt}`,
-          `⏳ your permission grant dies in ${Math.max(1, Math.floor(left / 3600))}h — re-sign at the dashboard /grant to keep the band riding.`,
+          `⏳ your grant expires in ${Math.max(1, Math.floor(left / 3600))}h — renew it at the dashboard /grant to keep the band riding.`,
         );
       }
     }
@@ -219,13 +220,11 @@ export function startNotifier(deps: NotifierDeps): NotifierHandle {
         );
       }
     }
-    if (inputs.gasWei !== null && inputs.gasWei > 0n && inputs.gasWei < LOW_GAS_WEI) {
-      // Chain- and mode-agnostic on purpose: there's no faucet on mainnet, and in
-      // paper mode nothing signs, so gas can't be what's stopping a trade. Also
-      // names gas-vs-capital — "top up the account" is what sends people to USDG.
+    if (inputs.lamports !== null && inputs.lamports > 0n && inputs.lamports < LOW_SOL_LAMPORTS) {
+      // Names SOL-vs-USDC — "top up the wallet" alone sends people to the wrong asset.
       await fire(
         "low-gas",
-        `⛽ native gas is low. If you're signing live trades, send a little <b>ETH</b> to the smart account or they stop landing — ETH is gas, USDG is capital. (In paper mode nothing signs, so gas doesn't matter; on testnet gas is the only thing worth sending.)`,
+        `⛽ SOL is low (under 0.01). Live swaps pay fees in SOL and the wallet keeps a reserve so it can always sell — send a little <b>SOL</b> to the agent wallet or trades will stop landing. (In paper mode nothing signs, so this doesn't matter.)`,
       );
     }
 
@@ -389,7 +388,7 @@ export function startNotifier(deps: NotifierDeps): NotifierHandle {
     },
     publishPrices: (prices) => {
       const next = new Map<string, number>();
-      for (const [sym, p] of prices) next.set(sym, Number(p.price8) / 1e8);
+      for (const [sym, p] of prices) next.set(sym, Number(p.price) / 1e8);
       latestPrices = next;
     },
   };

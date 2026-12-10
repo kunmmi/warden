@@ -50,9 +50,8 @@ export interface LlmStrategistConfig {
 function buildSignals(snap: Snapshot, universe: StrategistUniverse, at: Date): Signals {
   return {
     cashUsdg: Number(snap.cashUsdg) / 1e6,
-    vaultUsdg: Number(snap.vaultUsdg) / 1e6,
     equityUsdg:
-      Number(snap.cashUsdg + snap.vaultUsdg) / 1e6 +
+      Number(snap.cashUsdg) / 1e6 +
       [...snap.holdings.values()].reduce((s, h) => s + Number(h.valueUsdg) / 1e6, 0),
     holdings: [...snap.holdings.entries()].map(([symbol, h]) => ({
       symbol,
@@ -63,7 +62,7 @@ function buildSignals(snap: Snapshot, universe: StrategistUniverse, at: Date): S
       .filter(([symbol]) => universe.legs.has(symbol))
       .map(([symbol, p]) => ({
         symbol,
-        usd: Number(p.price8) / 1e8,
+        usd: Number(p.price) / 1e8,
         stale: p.stale,
       })),
     tradableSymbols: [...universe.legs.keys()],
@@ -82,7 +81,7 @@ export function makeLlmStrategist(cfg: LlmStrategistConfig): Strategy {
   return {
     name,
     async tick(snap: Snapshot): Promise<TradeIntent[]> {
-      if (!snap.sequencerUp) return [];
+      if (!snap.networkUp) return [];
       const t = now();
       if (lastDecisionAt !== null && t - lastDecisionAt < cfg.decisionIntervalMs) return [];
       lastDecisionAt = t;

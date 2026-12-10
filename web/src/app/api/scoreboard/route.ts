@@ -20,6 +20,7 @@ export interface ScoreboardEquityPoint {
 }
 
 export interface ScoreboardAgent {
+  /** The agent's wallet public key (the column keeps its EVM-era name). */
   smart_account: string;
   name: string;
   status: string;
@@ -32,7 +33,7 @@ export interface ScoreboardAgent {
   equity: ScoreboardEquityPoint[];
   pnl_usdg: number | null;
   max_drawdown_bps: number;
-  trades: { landed: number; rejected: number; reverted: number; volume_usdg: number };
+  trades: { landed: number; rejected: number; reverted: number; paper: number; volume_usdg: number };
 }
 
 export interface ScoreboardResponse {
@@ -85,7 +86,7 @@ export async function GET() {
         }
       }
 
-      let trades = { landed: 0, rejected: 0, reverted: 0, volume_usdg: 0 };
+      let trades = { landed: 0, rejected: 0, reverted: 0, paper: 0, volume_usdg: 0 };
       try {
         const t = db
           .prepare(
@@ -93,14 +94,16 @@ export async function GET() {
                SUM(CASE WHEN status = 'landed' THEN 1 ELSE 0 END) AS landed,
                SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected,
                SUM(CASE WHEN status = 'reverted' THEN 1 ELSE 0 END) AS reverted,
-               COALESCE(SUM(CASE WHEN status = 'landed' AND kind != 'vault-withdraw' THEN amount_usdg ELSE 0 END), 0) AS volume
+               SUM(CASE WHEN status = 'paper' THEN 1 ELSE 0 END) AS paper,
+               COALESCE(SUM(CASE WHEN status = 'landed' THEN amount_usdg ELSE 0 END), 0) AS volume
              FROM trades WHERE agent_id = ?`,
           )
-          .get(account) as { landed: number; rejected: number; reverted: number; volume: number };
+          .get(account) as { landed: number; rejected: number; reverted: number; paper: number; volume: number };
         trades = {
           landed: t.landed ?? 0,
           rejected: t.rejected ?? 0,
           reverted: t.reverted ?? 0,
+          paper: t.paper ?? 0,
           volume_usdg: t.volume ?? 0,
         };
       } catch {

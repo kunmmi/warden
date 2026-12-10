@@ -18,7 +18,7 @@ export function LogoMark({ size = 18 }: { size?: number }) {
         verticalAlign: "-0.15em",
         borderRadius: "50%",
         objectFit: "cover",
-        border: "1px solid var(--gold, #f0b90b)",
+        border: "1px solid var(--gold, #34d3a6)",
       }}
     />
   );

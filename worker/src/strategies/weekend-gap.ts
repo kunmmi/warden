@@ -21,7 +21,7 @@ import type { Snapshot } from "./types";
 
 export interface GapLeg {
   symbol: string;
-  token: `0x${string}`;
+  token: string;
   weightBps: number; // sums to 10_000 across legs
 }
 
@@ -29,17 +29,17 @@ export interface WeekendGapConfig {
   legs: GapLeg[];
   /** Total USDG (6dp) deployed per gap window across all legs. */
   enterBudgetUsdg: bigint;
-  swapRouter: `0x${string}`;
-  usdg: `0x${string}`;
+  swapProgram: string;
+  usdg: string;
 }
 
 export function weekendGapTick(cfg: WeekendGapConfig, snap: Snapshot): TradeIntent[] {
-  if (!snap.sequencerUp) return [];
+  if (!snap.networkUp) return [];
 
   const intents: TradeIntent[] = [];
 
   for (const leg of cfg.legs) {
-    if (snap.pausedTokens.has(leg.token.toLowerCase())) continue;
+    if (snap.pausedTokens.has(leg.token)) continue;
     const held = snap.holdings.get(leg.symbol);
     const marketClosed = snap.staleFeeds.has(leg.symbol);
 
@@ -50,7 +50,7 @@ export function weekendGapTick(cfg: WeekendGapConfig, snap: Snapshot): TradeInte
       if (slice === 0n || snap.cashUsdg < slice) continue;
       intents.push({
         kind: "swap",
-        target: cfg.swapRouter,
+        target: cfg.swapProgram,
         sellToken: cfg.usdg,
         buyToken: leg.token,
         sellAmountRaw: slice,
@@ -60,7 +60,7 @@ export function weekendGapTick(cfg: WeekendGapConfig, snap: Snapshot): TradeInte
       // EXIT at the open — full position, back to cash.
       intents.push({
         kind: "swap",
-        target: cfg.swapRouter,
+        target: cfg.swapProgram,
         sellToken: leg.token,
         buyToken: cfg.usdg,
         sellAmountRaw: held.rawBalance,

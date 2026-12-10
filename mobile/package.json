@@ -6,11 +6,11 @@
     "@expo/ui": "~57.0.8",
     "@expo/vector-icons": "^15.0.2",
     "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.0",
+    "@scure/base": "1.2.6",
+    "@scure/bip39": "1.6.0",
     "@shopify/flash-list": "2.3.2",
     "@tanstack/react-query": "5.101.4",
-    "@zerodev/ecdsa-validator": "5.4.9",
-    "@zerodev/permissions": "5.6.3",
-    "@zerodev/sdk": "5.5.10",
     "base-64": "^1.0.0",
     "events": "3.3.0",
     "expo": "~57.0.9",
@@ -43,10 +43,10 @@
     "react-native-web": "~0.21.0",
     "react-native-worklets": "0.10.1",
     "use-sync-external-store": "1.5.0",
-    "viem": "2.55.0",
     "zustand": "5.0.14"
   },
   "devDependencies": {
+    "@solana/web3.js": "1.99.0",
     "@types/base-64": "^1.0.2",
     "@types/react": "~19.2.2",
     "typescript": "~6.0.3",
@@ -70,6 +70,7 @@
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.0",
     "@shopify/flash-list": "2.3.2"
   }
 }

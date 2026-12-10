@@ -1,7 +1,7 @@
 import * as SecureStore from "expo-secure-store";
 
 /**
- * Where the owner key lives, and how we tell "gone" from "never existed".
+ * Where the recovery phrase lives, and how we tell "gone" from "never existed".
  *
  * THE FAILURE THIS GUARDS AGAINST. expo-secure-store can return null for two
  * completely different situations: nothing was ever stored, or the OS destroyed
@@ -11,7 +11,7 @@ import * as SecureStore from "expo-secure-store";
  * two are indistinguishable from the read alone.
  *
  * A naive app reads null, concludes "first run", generates a fresh key, and
- * strands a funded smart account forever. So a second, DELIBERATELY
+ * strands a funded wallet forever. So a second, DELIBERATELY
  * NON-AUTHENTICATED marker is written alongside. It survives what the key does not,
  * and the pair of them is what makes the distinction legible:
  *
